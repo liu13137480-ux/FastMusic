@@ -1,0 +1,10 @@
+# 极速音乐：纯 framework Java，无第三方库，全部类保留。
+-keep class com.fastmusic.app.** { *; }
+-dontobfuscate
+-dontoptimize
+-dontwarn **
+-dontnote **
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

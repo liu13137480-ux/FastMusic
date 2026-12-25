@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 蓝→靛→紫渐变圆角底（24 圆角，和系统图标观感更统一） -->
+    <path android:pathData="M24,0H84A24,24 0 0 1 108,24V84A24,24 0 0 1 84,108H24A24,24 0 0 1 0,84V24A24,24 0 0 1 24,0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="8"
+                android:startY="4"
+                android:endX="100"
+                android:endY="104">
+                <item android:offset="0" android:color="#FF2563EB" />
+                <item android:offset="0.52" android:color="#FF635BFF" />
+                <item android:offset="1" android:color="#FFA855F7" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!--
+      重绘的双八分音符（连梁 ♫）：
+      - 符杆 + 斜向上连梁用一根 6.4 宽圆头圆角描边折线一笔画成，转折圆润；
+      - 两个音符头为 -22° 倾斜的椭圆，更接近真实乐谱字形；
+      - 外框 x≈22.6~77.3（中心≈50.0，在上一轮左移 10% 基础上整体右移 6%）、y≈28.4~80.6（中心≈54.5），
+        左右/上下留白均衡，视觉重心落在图标正中。
+    -->
+    <path
+        android:pathData="M43.1,70.4 L43.1,37.2 L74.1,31.6 L74.1,70.4"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <group
+        android:rotation="-22"
+        android:pivotX="33.8"
+        android:pivotY="71.4">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M22.2,71.4 a11.6,8.7 0 1,0 23.2,0 a11.6,8.7 0 1,0 -23.2,0 Z" />
+    </group>
+    <group
+        android:rotation="-22"
+        android:pivotX="64.8"
+        android:pivotY="71.4">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M53.2,71.4 a11.6,8.7 0 1,0 23.2,0 a11.6,8.7 0 1,0 -23.2,0 Z" />
+    </group>
+</vector>

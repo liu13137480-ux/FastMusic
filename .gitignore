@@ -1,0 +1,44 @@
+# Build outputs
+/out/
+/build/
+*.apk
+*.ap_
+*.dex
+*.class
+*.log
+
+# Signing keys and secrets (NEVER commit)
+/syskey/
+*.jks
+*.keystore
+*.pk8
+*.pem
+*.p12
+*.pfx
+*.key
+keystore.properties
+local.properties
+secrets.properties
+.env
+
+# Captures, screenshots and temporary test data
+*.png.tmp
+*.har
+*.hprof
+/screenshots/
+/shots/
+
+# IDE / OS
+.idea/
+.gradle/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+
+# Local internal development notes (not part of public repository)
+/开发记录-*.md

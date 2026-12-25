@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:interpolator/decelerate_cubic"
+    android:duration="320">
+    <scale
+        android:fromXScale="0.72"
+        android:toXScale="1.0"
+        android:fromYScale="0.72"
+        android:toYScale="1.0"
+        android:pivotX="50%"
+        android:pivotY="86%" />
+    <alpha
+        android:fromAlpha="0.0"
+        android:toAlpha="1.0"
+        android:duration="220" />
+</set>
