@@ -24,7 +24,7 @@ import java.util.concurrent.Executors;
  * 5) 260ms 防抖，避免列表重建/切歌瞬间重复发起任务。
  */
 final class MatchScheduler {
-    private static final int WINDOW_SIZE = 3;
+    private static final int DEFAULT_WINDOW_SIZE = 3;
     private static final long DEBOUNCE_MS = 260L;
     private static final long GAP_BETWEEN_SONGS_MS = 320L;
     private static final ExecutorService POOL = Executors.newSingleThreadExecutor();
@@ -45,9 +45,11 @@ final class MatchScheduler {
                 + "|" + (s.source == null ? "" : s.source);
     }
 
-    /** 记录已匹配成功的直链（会话级）。 */
+    /** 记录已匹配成功的直链（会话级 + 第六十二轮持久化「可直接播放」标记）。 */
     static void rememberReady(Song s) {
-        if (s == null || s.resolvedUri == null || !s.resolvedUri.startsWith("http")) return;
+        if (s == null) return;
+        ReadyStore.mark(s);
+        if (s.resolvedUri == null || !s.resolvedUri.startsWith("http")) return;
         synchronized (READY_URLS) {
             READY_URLS.put(readyKey(s), s.resolvedUri);
         }
@@ -67,12 +69,81 @@ final class MatchScheduler {
         return true;
     }
 
-    /** 播放失败/失效时移除会话缓存，避免下次又恢复坏直链。 */
+    /**
+     * 第六十二轮：判断一首在线歌是否「可直接播放」（有新鲜直链 / 会话直链 / 持久匹配记录 / 整曲缓存 / 锁定音源）。
+     * 是则恢复绿色√并返回 true；自动匹配窗口据此绕过这些歌曲。
+     */
+    private static boolean isReadyRestore(Context app, Song s, Prefs prefs) {
+        if (s == null || !s.needsMatch()) return false;
+        if (s.matchState == Song.MATCH_READY) return true;
+        if (restoreReady(s)) {
+            ReadyStore.addKey(s);
+            return true;
+        }
+        if (ReadyStore.isReady(s)) {
+            if (s.resolvedUri == null || !s.resolvedUri.startsWith("http")) {
+                String cached = prefs == null ? null : SourceApi.cachedUrl(s, prefs);
+                if (cached != null && cached.startsWith("http")) {
+                    s.resolvedUri = cached;
+                    s.resolvedAt = System.currentTimeMillis();
+                }
+            }
+            s.matchState = Song.MATCH_READY;
+            return true;
+        }
+        if (app != null && OnlineCache.cachedAudio(app, s) != null) {
+            s.matchState = Song.MATCH_READY;
+            ReadyStore.addKey(s);
+            return true;
+        }
+        if (s.resolvedUri != null && s.resolvedUri.startsWith("http")
+                && System.currentTimeMillis() - s.resolvedAt < 10 * 60 * 1000L) {
+            s.matchState = Song.MATCH_READY;
+            ReadyStore.addKey(s);
+            return true;
+        }
+        String cached = prefs == null ? null : SourceApi.cachedUrl(s, prefs);
+        if (cached != null && cached.startsWith("http")) {
+            s.resolvedUri = cached;
+            s.resolvedAt = System.currentTimeMillis();
+            s.matchState = Song.MATCH_READY;
+            ReadyStore.addKey(s);
+            return true;
+        }
+        if (app != null && SourceApi.getLock(app, s) != null) {
+            s.matchState = Song.MATCH_READY;
+            ReadyStore.addKey(s);
+            return true;
+        }
+        return false;
+    }
+
+    /** 列表渲染前调用：给已缓存 / 已匹配成功 / 已锁定的在线歌曲恢复绿色√，不发起任何网络请求；批量写盘一次。 */
+    static void restorePersisted(Context ctx, List<Song> list, Prefs prefs) {
+        if (list == null || list.isEmpty()) return;
+        Context app = ctx == null ? null : ctx.getApplicationContext();
+        for (int i = 0; i < list.size(); i++) {
+            Song s = list.get(i);
+            // 已经是绿色√的歌曲无需重复判断，避免整表恢复时重复查缓存/锁
+            if (s == null || !s.needsMatch() || s.matchState == Song.MATCH_READY) continue;
+            try {
+                isReadyRestore(app, s, prefs);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            ReadyStore.flush();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 播放失败/失效时移除会话缓存与持久绿勾（整曲缓存仍存在时下次渲染会重新标绿）。 */
     static void forget(Song s) {
         if (s == null) return;
         synchronized (READY_URLS) {
             READY_URLS.remove(readyKey(s));
         }
+        ReadyStore.unmark(s);
     }
 
     /** 立即中断当前匹配（点击暂停/播放按钮、切歌、切换列表时调用）。 */
@@ -121,41 +192,39 @@ final class MatchScheduler {
         final Context app = ctx.getApplicationContext();
         final List<Song> snap = new ArrayList<>(list);
         final int anchor = Math.max(0, Math.min(snap.size() - 1, anchorIndex));
-        final int start;
-        if (snap.size() <= WINDOW_SIZE) start = 0;
-        else start = Math.max(0, Math.min(snap.size() - WINDOW_SIZE, anchor - WINDOW_SIZE / 2));
-        final int end = Math.min(snap.size(), start + WINDOW_SIZE);
+        // 第六十二轮：先恢复整张列表中「已缓存 / 已匹配成功 / 已锁定」歌曲的绿色√（含跨重启的持久记录）
+        restorePersisted(app, snap, prefs);
 
-        // 只把已缓存 / 已有新鲜直链的歌曲先置为成功；其余全部保持未知，轮到哪一首才标记「匹配中」
+        // 只把已缓存 / 已有新鲜直链 / 已匹配成功（绿勾）的歌曲置为成功并跳过；
+        // 从锚点向两侧扩展，绕过这些歌曲，最多挑「设置 → 同时解析数量」指定的首数（1~10，默认 3）；
+        // 其余保持未知，轮到哪一首才标记「匹配中」
+        final int windowSize = prefs == null ? DEFAULT_WINDOW_SIZE
+                : Math.max(1, Math.min(10, prefs.matchParseCount()));
         final List<Song> todo = new ArrayList<>();
-        for (int i = start; i < end; i++) {
-            final Song s = snap.get(i);
-            if (s == null || !s.needsMatch()) continue;
-            // 同会话内已匹配成功过：即使列表重建产生了新的歌曲对象也直接恢复成功状态
-            if (restoreReady(s)) continue;
-            if (OnlineCache.cachedAudio(app, s) != null) {
-                s.matchState = Song.MATCH_READY;
-                continue;
+        for (int step = 0; step < snap.size() && todo.size() < windowSize; step++) {
+            int a = anchor - step;
+            int b = anchor + step;
+            for (int k = 0; k < 2; k++) {
+                if (todo.size() >= windowSize) break;
+                int idx = k == 0 ? a : b;
+                if (step == 0 && k == 1) continue;
+                if (idx < 0 || idx >= snap.size()) continue;
+                final Song s = snap.get(idx);
+                if (s == null || !s.needsMatch()) continue;
+                // 上方 restorePersisted 已一次性恢复整表；绿勾/已缓存/锁定直接复用，不再逐首重复查缓存
+                if (s.matchState == Song.MATCH_READY) continue;
+                if (s.matchState == Song.MATCH_FAILED) {
+                    // 第五十九轮：失败歌曲不再永久跳过——负缓存保护期（20s）内仍保持失败，过期后回到窗口就自动重试一次
+                    if (SourceApi.negativeActive(s)) continue;
+                }
+                if (s.matchState == Song.MATCHING) continue; // 正在被播放服务现场解析，避免重复请求
+                s.matchState = Song.MATCH_UNKNOWN;
+                todo.add(s);
             }
-            if (s.resolvedUri != null && s.resolvedUri.startsWith("http")
-                    && System.currentTimeMillis() - s.resolvedAt < 10 * 60 * 1000L) {
-                s.matchState = Song.MATCH_READY;
-                continue;
-            }
-            // 同一首歌本次会话内之前匹配成功过（内存缓存命中）：直接复用直链，不再重新匹配
-            String cached = SourceApi.cachedUrl(s, prefs);
-            if (cached != null && cached.startsWith("http")) {
-                s.resolvedUri = cached;
-                s.resolvedAt = System.currentTimeMillis();
-                s.matchState = Song.MATCH_READY;
-                continue;
-            }
-            // 第三十二轮：已经显示绿色√的歌曲保持成功状态，不因窗口滑动/点击其他歌曲被重置为未匹配或重新匹配
-            if (s.matchState == Song.MATCH_READY) continue;
-            if (s.matchState == Song.MATCH_FAILED) continue; // 失败歌曲点击后再单独重新匹配
-            if (s.matchState == Song.MATCHING) continue; // 正在被播放服务现场解析，避免重复请求
-            s.matchState = Song.MATCH_UNKNOWN;
-            todo.add(s);
+        }
+        try {
+            ReadyStore.flush();
+        } catch (Throwable ignored) {
         }
 
         pendingTask = new Runnable() {

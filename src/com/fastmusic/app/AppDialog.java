@@ -264,9 +264,12 @@ final class AppDialog extends FrameLayout {
             btns.setGravity(Gravity.CENTER_VERTICAL);
             btns.setPadding(0, U.dpi(ctx, 16), 0, 0);
             Btn neutral = null, negative = null, positive = null;
+            final List<Btn> neutrals = new ArrayList<>();
             for (Btn b : buttons) {
-                if (b.kind == NEUTRAL) neutral = b;
-                else if (b.kind == NEGATIVE) negative = b;
+                if (b.kind == NEUTRAL) {
+                    neutral = b;
+                    neutrals.add(b);
+                } else if (b.kind == NEGATIVE) negative = b;
                 else positive = b;
             }
             int bw = U.dpi(ctx, 78);
@@ -289,10 +292,15 @@ final class AppDialog extends FrameLayout {
                     btns.addView(bv, blp);
                 }
             } else {
-                if (neutral != null) {
-                    TextView nv = makeBtn(neutral);
-                    btns.addView(nv, new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, bh));
+                // 左侧可放多个辅助按钮（如「重选文件夹」+「刷新」），按添加顺序从左到右排列
+                for (int i = 0; i < neutrals.size(); i++) {
+                    TextView nv = makeBtn(neutrals.get(i));
+                    // 第五十四轮：辅助按钮最小宽度与「取消」等按钮一致（78dp），「刷新」等短文案不再比「取消」窄
+                    nv.setMinWidth(bw);
+                    LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, bh);
+                    if (i > 0) nlp.leftMargin = U.dpi(ctx, 8);
+                    btns.addView(nv, nlp);
                 }
                 View spacer = new View(ctx);
                 btns.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));

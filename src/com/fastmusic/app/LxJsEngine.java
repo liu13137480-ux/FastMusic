@@ -112,12 +112,21 @@ public final class LxJsEngine {
 
     /** 与 resolve 相同，但额外返回命中的候选下标，供多音源评分排序。 */
     static Resolved resolveHit(Context ctx, String key, String scriptUrl, String accelUrl, List<SourceApi.Candidate> candidates, String quality) {
+        return resolveHit(ctx, key, scriptUrl, accelUrl, candidates, quality, 0);
+    }
+
+    /**
+     * 第五十六轮：从候选列表的 startIndex 开始让脚本逐个尝试（前面返回的直链探测不可播时，从下一个候选继续）。
+     */
+    static Resolved resolveHit(Context ctx, String key, String scriptUrl, String accelUrl, List<SourceApi.Candidate> candidates, String quality, int startIndex) {
         if (ctx == null || key == null || key.isEmpty() || candidates == null || candidates.isEmpty()) return null;
+        if (startIndex < 0) startIndex = 0;
+        if (startIndex >= candidates.size()) return null;
         String script = fetchScript(scriptUrl, accelUrl);
         if (script == null || script.trim().isEmpty()) return null;
         LxJsEngine engine = getOrCreate(ctx, key, scriptUrl, script);
         if (engine == null) return null;
-        return engine.run(scriptUrl, script, candidates, quality);
+        return engine.run(scriptUrl, script, candidates, quality, startIndex);
     }
 
     /** 启动时后台预热：提前拉脚本、建 WebView、注入 shim 并等待 inited，避免第一次匹配被 3s 超时切掉。 */
@@ -271,7 +280,7 @@ public final class LxJsEngine {
 
     // 同一个音源共享一个 WebView / currentToken，必须串行执行：
     // 否则当前播放匹配与后台预匹配同时命中同一音源时会互相覆盖 token，导致结果被丢弃、看起来卡死无音源。
-    private synchronized Resolved run(final String scriptUrl, final String script, final List<SourceApi.Candidate> candidates, final String quality) {
+    private synchronized Resolved run(final String scriptUrl, final String script, final List<SourceApi.Candidate> candidates, final String quality, final int startIndex) {
         try {
             if (Thread.currentThread().isInterrupted()) return null;
             if (!ensureInit(scriptUrl, script)) return null;
@@ -291,7 +300,7 @@ public final class LxJsEngine {
             String token = "t" + System.nanoTime();
             currentToken = token;
             resultQueue.clear();
-            final String js = "window.__lxRun(" + JSONObject.quote(token) + "," + JSONObject.quote(arr.toString()) + ");";
+            final String js = "window.__lxRun(" + JSONObject.quote(token) + "," + JSONObject.quote(arr.toString()) + "," + startIndex + ");";
             MAIN.post(new Runnable() {
                 @Override
                 public void run() {
@@ -485,7 +494,7 @@ public final class LxJsEngine {
 
         private static final String SHIM_JS =
             "window.__SCRIPT_RAW__='';window.__lxHandlers={};window.__lxPending={};window.__lxSeq=0;window.__lxInited=false;function __lxParse(t){try{return JSON.parse(t)}catch(e){return t}}function __md5(str){var s=encodeURIComponent(String(str));var b=[];for(var i=0;i<s.length;i++){if(s.charAt(i)==='%'){b.push(parseInt(s.substr(i+1,2),16));i+=2}else b.push(s.charCodeAt(i))}var n=b.length;b.push(128);while(b.length%64!==56)b.push(0);var bl=n*8;b.push(bl&255,(bl>>>8)&255,(bl>>>16)&255,(bl>>>24)&255,0,0,0,0);var A=1732584193,B=-271733879,C=-1732584194,D=271733878;function F(x,y,z){return (x&y)|((~x)&z)}function G(x,y,z){return (x&z)|(y&(~z))}function H(x,y,z){return x^y^z}function I(x,y,z){return y^(x|(~z))}function rot(x,c){return (x<<c)|(x>>>(32-c))}var K=[-680876936,-389564586,606105819,-1044525330,-176418897,1200080426,-1473231341,-45705983,1770035416,-1958414417,-42063,-1990404162,1804603682,-40341101,-1502002290,1236535329,-165796510,-1069501632,643717713,-373897302,-701558691,38016083,-660478335,-405537848,568446438,-1019803690,-187363961,1163531501,-1444681467,-51403784,1735328473,-1926607734,1839030562,-35309556,-1530992060,1272893353,-155497632,-1094730640,681279174,-358537222,-722521979,76029189,-640364487,-421815835,530742520,-995338651,718787259,-343485551];var S=[7,12,17,22,5,9,14,20,4,11,16,23,6,10,15,21];for(var off=0;off<b.length;off+=64){var w=[];for(var j=0;j<64;j+=4)w[j>>2]=b[off+j]|(b[off+j+1]<<8)|(b[off+j+2]<<16)|(b[off+j+3]<<24);var a0=A,b0=B,c0=C,d0=D;for(var i=0;i<64;i++){var f0,g;if(i<16){f0=F(b0,c0,d0);g=i}else if(i<32){f0=G(b0,c0,d0);g=(5*i+1)%16}else if(i<48){f0=H(b0,c0,d0);g=(3*i+5)%16}else{f0=I(b0,c0,d0);g=(7*i)%16}var tmp=d0;var sum=(a0+f0+K[i]+w[g])|0;var nb=(b0+rot(sum,S[i%4]))|0;d0=c0;c0=b0;b0=nb;a0=tmp}A=(A+a0)|0;B=(B+b0)|0;C=(C+c0)|0;D=(D+d0)|0}function hx(x){var t='0123456789abcdef';var out='';for(var i=0;i<4;i++){var v=(x>>>(i*8))&255;out+=t.charAt((v>>>4)&15)+t.charAt(v&15)}return out}return hx(A)+hx(B)+hx(C)+hx(D)}window.lx={EVENT_NAMES:{request:'request',inited:'inited',updateAlert:'updateAlert'},env:'mobile',version:'2.12.6',get currentScriptInfo(){return {rawScript:window.__SCRIPT_RAW__||''}},on:function(ev,fn){window.__lxHandlers[ev]=fn},send:function(ev,data){if(ev==='inited'){window.__lxInited=true;}try{AndroidLx.onEvent(String(ev),JSON.stringify(data||{}))}catch(e){}},request:function(url,options,cb){var id=++window.__lxSeq;window.__lxPending[String(id)]=cb;try{AndroidLx.http(String(id),String(url),JSON.stringify(options||{}))}catch(e){delete window.__lxPending[String(id)];try{cb(String(e))}catch(_){}}},utils:{buffer:{from:function(v,enc){if(typeof v==='string'){if(enc==='base64'){var bin=atob(v);var arr=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);return arr}if(enc==='hex'){var out=[];for(var i=0;i<v.length;i+=2)out.push(parseInt(v.substr(i,2),16));return new Uint8Array(out)}var es=encodeURIComponent(v);var bs=[];for(var i=0;i<es.length;i++){if(es.charAt(i)==='%'){bs.push(pars" +
-            "eInt(es.substr(i+1,2),16));i+=2}else bs.push(es.charCodeAt(i))}return new Uint8Array(bs)}return new Uint8Array(v)},bufToString:function(buf,enc){var u=buf instanceof Uint8Array?buf:new Uint8Array(buf);var s='';for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);if(enc==='base64')return btoa(s);if(enc==='hex'){var h='';for(var i=0;i<u.length;i++)h+=('0'+u[i].toString(16)).slice(-2);return h}try{return decodeURIComponent(escape(s))}catch(e){return s}}},crypto:{md5:function(str){return __md5(str)},aesEncrypt:function(){throw new Error('aesEncrypt not supported')}}}};window.__lxResp=function(id,err,status,bodyText,headers){var cb=window.__lxPending[String(id)];if(!cb)return;delete window.__lxPending[String(id)];if(err){try{cb(err)}catch(e){}return}try{cb(null,{statusCode:status,status:status,body:__lxParse(bodyText),headers:__lxParse(headers)||{}})}catch(e){try{cb(String(e))}catch(_){}}};window.__lxRun=function(token,candsJson){var cands=JSON.parse(candsJson);var h=window.__lxHandlers['request'];if(!h){AndroidLx.result(token,'','no handler');return}var last='';function step(i){if(i>=cands.length){AndroidLx.result(token,'','no url '+(last||''));return}var c=cands[i];try{var r=h({action:'musicUrl',source:c.source,info:c.info});Promise.resolve(r).then(function(u){if(typeof u==='string'&&u.indexOf('http')===0){AndroidLx.result(token,u,'IDX:'+i)}else{step(i+1)}},function(e){last=String(e);step(i+1)})}catch(e){last=String(e);step(i+1)}}step(0)};";
+            "eInt(es.substr(i+1,2),16));i+=2}else bs.push(es.charCodeAt(i))}return new Uint8Array(bs)}return new Uint8Array(v)},bufToString:function(buf,enc){var u=buf instanceof Uint8Array?buf:new Uint8Array(buf);var s='';for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);if(enc==='base64')return btoa(s);if(enc==='hex'){var h='';for(var i=0;i<u.length;i++)h+=('0'+u[i].toString(16)).slice(-2);return h}try{return decodeURIComponent(escape(s))}catch(e){return s}}},crypto:{md5:function(str){return __md5(str)},aesEncrypt:function(){throw new Error('aesEncrypt not supported')}}}};window.__lxResp=function(id,err,status,bodyText,headers){var cb=window.__lxPending[String(id)];if(!cb)return;delete window.__lxPending[String(id)];if(err){try{cb(err)}catch(e){}return}try{cb(null,{statusCode:status,status:status,body:__lxParse(bodyText),headers:__lxParse(headers)||{}})}catch(e){try{cb(String(e))}catch(_){}}};window.__lxRun=function(token,candsJson,startIdx){var cands=JSON.parse(candsJson);var h=window.__lxHandlers['request'];if(!h){AndroidLx.result(token,'','no handler');return}var last='';function step(i){if(i>=cands.length){AndroidLx.result(token,'','no url '+(last||''));return}var c=cands[i];try{var r=h({action:'musicUrl',source:c.source,info:c.info});Promise.resolve(r).then(function(u){if(typeof u==='string'&&u.indexOf('http')===0){AndroidLx.result(token,u,'IDX:'+i)}else{step(i+1)}},function(e){last=String(e);step(i+1)})}catch(e){last=String(e);step(i+1)}}step(startIdx||0)};";
 
     private static final String SHIM_HTML =
             "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>";

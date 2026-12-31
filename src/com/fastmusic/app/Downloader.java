@@ -95,7 +95,7 @@ final class Downloader {
                     conn.setConnectTimeout(8000);
                     conn.setReadTimeout(20000);
                     conn.setInstanceFollowRedirects(true);
-                    conn.setRequestProperty("User-Agent", "FastMusic/0.0.13 (Android)");
+                    conn.setRequestProperty("User-Agent", "FastMusic/0.0.46 (Android)");
                     int code = conn.getResponseCode();
                     if (code < 200 || code >= 300) {
                         postError(cb, "下载失败：HTTP " + code);

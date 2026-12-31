@@ -23,7 +23,7 @@ final class LanLinkServer {
         void onLink(String link);
     }
 
-    private final String mode; // source
+    private final String mode; // source / mf
     private final Callback callback;
     private ServerSocket server;
     private volatile boolean running;
@@ -31,8 +31,12 @@ final class LanLinkServer {
     private int port;
 
     LanLinkServer(String mode, Callback callback) {
-        this.mode = "source";
+        this.mode = mode == null ? "source" : mode;
         this.callback = callback;
+    }
+
+    private boolean isMf() {
+        return "mf".equals(mode);
     }
 
     boolean start() {
@@ -192,9 +196,10 @@ final class LanLinkServer {
     }
 
     private String formHtml(String old, String error) {
-        String title = "填写自定义音源链接";
-        String hint = "粘贴 JS 音源脚本 .js 链接或 URL 模板";
-        String tip = "车机会自动添加并启用该音源";
+        boolean mf = isMf();
+        String title = mf ? "填写 MusicFree 音源链接" : "填写自定义音源链接";
+        String hint = mf ? "粘贴 MusicFree 插件 .js / 订阅 .json / txt 地址列表链接" : "粘贴 JS 音源脚本 .js 链接或 URL 模板";
+        String tip = mf ? "车机会自动下载、解析并启用该音源" : "车机会自动添加并启用该音源";
         String safeOld = esc(old);
         String err = error == null ? "" : "<div class=\"err\">" + esc(error) + "</div>";
         return "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
@@ -223,7 +228,7 @@ final class LanLinkServer {
                 + "h1{font-size:22px;margin:0 0 8px;color:#16203a}p{font-size:15px;color:#5b6785;line-height:1.6;margin:0}"
                 + ".link{margin-top:14px;padding:12px;border-radius:12px;background:#f4f7ff;color:#2563eb;font-size:13px;word-break:break-all}"
                 + "</style></head><body><div class=\"card\"><div class=\"ok\">✓</div><h1>已提交到车机</h1>"
-                + "<p>车机正在添加自定义音源，可以关闭本页面了。</p>"
+                + "<p>" + (isMf() ? "车机正在下载并解析 MusicFree 音源，可以关闭本页面了。" : "车机正在添加自定义音源，可以关闭本页面了。") + "</p>"
                 + "<div class=\"link\">" + esc(link) + "</div></div></body></html>";
     }
 

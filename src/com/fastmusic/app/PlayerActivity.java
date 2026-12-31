@@ -50,7 +50,7 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
     private VinylView vinyl;
     private TextView titleTv, artistTv, curTime, durTime;
     private SeekBar seek;
-    private IconView playBtn, modeBtn, prevBtn, nextBtn, favBtn;
+    private IconView playBtn, modeBtn, prevBtn, nextBtn, favBtn, fxBtn;
     private boolean vinylScrubbing;
     private long vinylScrubTarget;
 
@@ -161,7 +161,21 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
         return U.dpi(this, dp);
     }
 
+    private int winW = 0, winH = 0;
+    private int builtW = 0, builtH = 0;
+    private long lastRebuildAt = 0L;
+    private boolean rebuildScheduled = false;
+
+    /** 第七十八轮：实际窗口宽高（支持车机桌面非固定比例小窗/PiP，不再用整块屏幕尺寸估算）。 */
     private int sw() {
+        if (winW > 0) return winW;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Rect b = getWindowManager().getCurrentWindowMetrics().getBounds();
+                if (b.width() > 0) return b.width();
+            }
+        } catch (Throwable ignored) {
+        }
         DisplayMetrics dm = getResources().getDisplayMetrics();
         return dm.widthPixels;
     }
@@ -171,8 +185,57 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
     }
 
     private int sh() {
+        if (winH > 0) return winH;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Rect b = getWindowManager().getCurrentWindowMetrics().getBounds();
+                if (b.height() > 0) return b.height();
+            }
+        } catch (Throwable ignored) {
+        }
         DisplayMetrics dm = getResources().getDisplayMetrics();
         return dm.heightPixels;
+    }
+
+    /** 窗口尺寸变化（小窗拖动改比例、横竖屏、桌面画中画）时按真实窗口重新计算布局。
+     *  第八十轮：增加稳定阈值与节流，避免部分车机系统（TS10S Android 12）因状态栏/沉浸式
+     *  反复触发 layout 导致 buildUi 无限重建而崩溃。 */
+    private void watchWindowSize(final FrameLayout r) {
+        r.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                       int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                int w = right - left, h = bottom - top;
+                if (w <= 0 || h <= 0) return;
+                int refW = winW > 0 ? winW : builtW;
+                int refH = winH > 0 ? winH : builtH;
+                int tolW = Math.max(d(20), Math.round(refW * 0.08f));
+                int tolH = Math.max(d(20), Math.round(refH * 0.08f));
+                if (Math.abs(w - refW) <= tolW && Math.abs(h - refH) <= tolH) {
+                    if (winW <= 0) { winW = w; winH = h; }
+                    return;
+                }
+                winW = w;
+                winH = h;
+                long now = System.currentTimeMillis();
+                if (rebuildScheduled || now - lastRebuildAt < 450L) return;
+                rebuildScheduled = true;
+                lastRebuildAt = now;
+                r.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        rebuildScheduled = false;
+                        if (isFinishing() || isDestroyed()) return;
+                        try {
+                            lastSong = null;
+                            buildUi();
+                            if (svc != null) updateAll(true);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, 120L);
+            }
+        });
     }
 
     @Override
@@ -204,8 +267,11 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
 
     private void buildUi() {
         boolean land = U.isLandscape(this);
+        builtW = sw();
+        builtH = sh();
         Compat.immersive(this, !th.dark);
         root = new FrameLayout(this);
+        watchWindowSize(root);
 
         bg = new FlowBgView(this);
         bg.setDark(th.dark);
@@ -468,6 +534,21 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
             }
         });
         pressFlash(modeWrap);
+
+        // 第五十四轮：随机（播放模式）按钮右侧增加音质选择按钮（喇叭 + 声波图形图标，样式同左侧随机按钮）
+        IconView qualIcon = new IconView(this, Icons.QUALITY, iconDim());
+        FrameLayout qualWrap = glassControl(qualIcon, small);
+        LinearLayout.LayoutParams qualLp = new LinearLayout.LayoutParams(small, small);
+        qualLp.leftMargin = d(4);
+        cr.addView(qualWrap, qualLp);
+        qualWrap.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showQualityDialog();
+            }
+        });
+        pressFlash(qualWrap);
+
         View sp1 = new View(this);
         cr.addView(sp1, llp(0, 1, 1));
 
@@ -503,6 +584,20 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
         View sp2 = new View(this);
         cr.addView(sp2, llp(0, 1, 1));
 
+        // 第四十六轮：恢复音效按钮（均衡器 / MAX / 混响 / 压限器），开启时图标变主题色
+        fxBtn = new IconView(this, Icons.FX, (prefs != null && prefs.fxEnabled()) ? th.accent : dim);
+        FrameLayout fxWrap = glassControl(fxBtn, small);
+        LinearLayout.LayoutParams fxlp = new LinearLayout.LayoutParams(small, small);
+        fxlp.rightMargin = d(8);
+        cr.addView(fxWrap, fxlp);
+        fxWrap.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showFxDialog();
+            }
+        });
+        pressFlash(fxWrap);
+
         favBtn = new IconView(this, Icons.HEART, dim);
         FrameLayout favWrap = glassControl(favBtn, small);
         cr.addView(favWrap, new LinearLayout.LayoutParams(small, small));
@@ -524,7 +619,35 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
         int padH = (int) U.clamp(sw() * 0.045f, d(18), d(34));
-        col.setPadding(padH, topPad() + d(42), padH, U.navBarHeight(this) + d(10));
+        // 第七十八轮：桌面画中画/自由小窗比例不固定，底部留白按窗口真实高度和实际系统 inset 计算；
+        // 画中画/小窗没有底部导航栏时不再叠加 navBarHeight，避免底部多出一整块空白。
+        boolean pipMode = false, multiMode = false;
+        try {
+            pipMode = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode();
+            multiMode = Build.VERSION.SDK_INT >= 24 && isInMultiWindowMode();
+        } catch (Throwable ignored) {
+        }
+        boolean compactWindow = pipMode || multiMode || sh() < d(560);
+        int insetBottom = 0;
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                android.view.WindowInsets wi = getWindow().getDecorView().getRootWindowInsets();
+                if (wi != null) insetBottom = wi.getSystemWindowInsetBottom();
+            } catch (Throwable ignored) {
+            }
+        }
+        int bottomPad;
+        if (pipMode || multiMode || sh() < 1200) {
+            // 第七十九轮：车机桌面小窗/画中画/嵌入式窗口（无底部系统导航栏）一律只留 8dp，
+            // 不再拿 navigation_bar_height 资源值硬垫 48dp（嵌入式小窗不报 multiWindow 也照样生效）。
+            bottomPad = d(8);
+        } else if (insetBottom > 0) {
+            bottomPad = insetBottom + d(8);
+        } else {
+            // 全屏手机：保持原来的底部留白
+            bottomPad = U.navBarHeight(this) + d(10);
+        }
+        col.setPadding(padH, topPad() + d(42), padH, bottomPad);
 
         int topBtnSpace = (int) U.clamp(Math.min(sw(), sh()) * 0.045f, d(38), d(48));
         int coverSize = (int) Math.min(sw() * 0.58f, sh() * 0.30f);
@@ -693,6 +816,7 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
         updateMatchGate();
         if (modeBtn != null) modeBtn.setIcon(modeIcon(svc.mode()));
         updateFavIcon(cur);
+        updateFxIcon();
         refreshProgress();
     }
 
@@ -770,6 +894,132 @@ public class PlayerActivity extends Activity implements PlaybackService.StateLis
         boolean fav = cur != null && FavStore.isFav(this, cur);
         favBtn.setIcon(fav ? Icons.HEART_FILL : Icons.HEART);
         favBtn.setIconColor(fav ? U.HEART_RED : iconDim());
+    }
+
+    private void updateFxIcon() {
+        if (fxBtn == null || prefs == null) return;
+        fxBtn.setIconColor(prefs.fxEnabled() ? th.accent : iconDim());
+    }
+
+    private void showFxDialog() {
+        if (isFinishing() || prefs == null) return;
+        FxDialog.show(root, th, prefs, svc, new Runnable() {
+            @Override
+            public void run() {
+                updateFxIcon();
+            }
+        });
+    }
+
+    // ==================== 第五十四轮：音质选择 ====================
+
+    private static final String[] QUALITY_NAMES = {"自动", "128K", "320K", "FLAC", "FLAC 24bit"};
+    private static final String[] QUALITY_ITEMS = {
+            "自动 · 先 320K，再 FLAC",
+            "128K · MP3 · 128 kbps",
+            "320K · MP3 · 320 kbps",
+            "FLAC · 无损 · 约 900 kbps",
+            "FLAC 24bit · 无损 · 约 2000 kbps"
+    };
+
+    private void showQualityDialog() {
+        if (isFinishing() || svc == null) return;
+        final Song cur = svc.currentSong();
+        if (cur == null) return;
+        if (cur.online) showOnlineQualityDialog(cur);
+        else showLocalQualityDialog(cur);
+    }
+
+    /** 本地歌曲：显示格式、码率、文件大小、具体文件位置。 */
+    private void showLocalQualityDialog(final Song s) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        int kb = s.bitrateKbps();
+        String br = kb > 0 ? kb + " kbps" : "未知";
+        String sz = fmtSize(s.size);
+        String loc = (s.path != null && !s.path.isEmpty()) ? s.path
+                : (s.uri != null && !s.uri.isEmpty() ? s.uri : "未知");
+        addQualityInfoRow(panel, "格式", s.format(), true);
+        addQualityInfoRow(panel, "码率", br, false);
+        addQualityInfoRow(panel, "文件大小", sz, false);
+        addQualityInfoRow(panel, "文件位置", loc, false);
+        AppDialog.create(this, th).title("音质").view(panel)
+                .button("确定", AppDialog.POSITIVE, null).show(root);
+    }
+
+    private void addQualityInfoRow(LinearLayout parent, String label, String value, boolean first) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.TOP);
+        TextView l = tv(label, 13f, subCol(), false);
+        l.setSingleLine(true);
+        row.addView(l, new LinearLayout.LayoutParams(d(70), W));
+        TextView v = tv(value == null || value.isEmpty() ? "未知" : value, 13.5f, textCol(), true);
+        v.setLineSpacing(0f, 1.2f);
+        row.addView(v, new LinearLayout.LayoutParams(0, W, 1f));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(M, W);
+        rlp.topMargin = first ? 0 : d(8);
+        parent.addView(row, rlp);
+    }
+
+    private static String qualityKeyForPref(int pref) {
+        switch (pref) {
+            case 1:
+                return "128k";
+            case 2:
+                return "320k";
+            case 3:
+                return "flac";
+            case 4:
+                return "flac24bit";
+            default:
+                return null;
+        }
+    }
+
+    /** 音质档位 → 格式 / 码率说明；未知档位返回 null。 */
+    private static String qualityDesc(String q) {
+        if ("128k".equals(q)) return "128K · MP3 · 128 kbps";
+        if ("320k".equals(q)) return "320K · MP3 · 320 kbps";
+        if ("flac".equals(q)) return "FLAC · 无损 · 约 900 kbps";
+        if ("flac24bit".equals(q)) return "FLAC 24bit · 无损 · 约 2000 kbps";
+        return null;
+    }
+
+    /** 在线（音源）歌曲：显示当前播放的格式码率，可手动选择播放音质档位。 */
+    private void showOnlineQualityDialog(final Song cur) {
+        final int sel = safeQuality(prefs != null ? prefs.audioQuality() : 0);
+        String cq = cur.resolvedQuality;
+        if (cq == null && svc != null && prefs != null) cq = SourceApi.cachedQuality(cur, prefs);
+        String curDesc = qualityDesc(cq);
+        String msg = "当前播放：" + (curDesc != null ? curDesc : "自动匹配（先 320K，再 FLAC）")
+                + "\n手动选择后按所选档位重新匹配并继续播放";
+        AppDialog.create(this, th)
+                .title("音质选择")
+                .message(msg)
+                .items(QUALITY_ITEMS, sel, new AppDialog.OnItem() {
+                    @Override
+                    public void onItem(int which) {
+                        int q = safeQuality(which);
+                        if (q == sel) return;
+                        if (prefs != null) prefs.setAudioQuality(q);
+                        if (svc != null) svc.switchOnlineQuality(q);
+                        U.toast(PlayerActivity.this, "正在切换音质：" + QUALITY_NAMES[q]);
+                    }
+                })
+                .show(root);
+    }
+
+    private static int safeQuality(int v) {
+        return Math.max(0, Math.min(4, v));
+    }
+
+    private static String fmtSize(long b) {
+        if (b <= 0) return "未知";
+        if (b >= 1L << 30) return String.format(java.util.Locale.US, "%.2f GB", b / (double) (1L << 30));
+        if (b >= 1L << 20) return String.format(java.util.Locale.US, "%.1f MB", b / (double) (1L << 20));
+        if (b >= 1L << 10) return String.format(java.util.Locale.US, "%.0f KB", b / (double) (1L << 10));
+        return b + " B";
     }
 
     private void refreshProgress() {

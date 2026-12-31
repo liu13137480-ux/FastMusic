@@ -26,7 +26,7 @@ import javax.net.ssl.SSLContext;
  */
 final class OnlineApi {
     static final String SOURCE_ITUNES = "iTunes";
-    private static final String UA = "FastMusic/0.0.13 (Android)";
+    private static final String UA = "FastMusic/0.0.46 (Android)";
 
     private OnlineApi() {
     }
@@ -97,6 +97,55 @@ final class OnlineApi {
         return new String(bo.toByteArray(), "UTF-8");
     }
 
+    /** 下载二进制内容（封面图等）；限制最大字节数，防止异常大图。 */
+    static byte[] getBytes(String urlStr, int connectMs, int readMs, int maxBytes) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            if (conn instanceof HttpsURLConnection) enableTls12((HttpsURLConnection) conn);
+            conn.setConnectTimeout(connectMs);
+            conn.setReadTimeout(readMs);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("Accept", "image/*,*/*;q=0.8");
+            conn.setRequestProperty("Referer", "https://y.qq.com/");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            String ct = conn.getContentType();
+            if (ct != null && ct.toLowerCase(Locale.ROOT).startsWith("text/")) return null;
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (bo.size() + n > maxBytes) {
+                    in.close();
+                    return null;
+                }
+                bo.write(buf, 0, n);
+            }
+            in.close();
+            byte[] b = bo.toByteArray();
+            return b.length == 0 ? null : b;
+        } catch (Throwable e) {
+            return null;
+        } finally {
+            if (conn != null) try {
+                conn.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 判断字节是否为 JPG / PNG / WEBP 图片，返回 MIME；不是图片返回 null。 */
+    static String imageMime(byte[] b) {
+        if (b == null || b.length < 12) return null;
+        if ((b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8) return "image/jpeg";
+        if ((b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return "image/png";
+        if (b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return "image/webp";
+        return null;
+    }
 
     /** 简单 POST JSON 请求。 */
     static String postJson(String urlStr, String jsonBody, int connectMs, int readMs, String ua, String referer) throws IOException {
@@ -238,31 +287,70 @@ final class OnlineApi {
         }
     }
 
-    /** 搜索专辑封面（优先使用国内源）。 */
+    /** 搜专辑封面用的浏览器 UA 和 Referer（QQ 接口不带 Referer 会返回「禁止跨域访问」）。 */
+    private static final String UA_COVER = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+    private static final String REF_QQ = "https://y.qq.com/";
+
+    /** QQ 专辑 mid 固定是 14 位字母数字；某些新歌返回的是纯数字专辑 id，拼出来的封面地址是 404。 */
+    private static boolean validAlbumMid(String mid) {
+        if (mid == null) return false;
+        String m = mid.trim();
+        if (m.length() != 14) return false;
+        for (int i = 0; i < m.length(); i++) {
+            char c = m.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** 搜索专辑封面（优先使用国内源）。带 Referer，校验专辑 mid，首个关键词没拿到有效封面就换关键词再搜。 */
     static String searchQQCover(String title, String artist) {
         try {
             String t = title == null ? "" : title.trim();
             if (t.isEmpty()) return null;
             String ar = artist == null ? "" : artist.trim();
             if ("未知歌手".equals(ar) || "<unknown>".equalsIgnoreCase(ar)) ar = "";
-            String term = ar.isEmpty() ? t : t + " " + ar;
-            String url = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?w=" + enc(term)
-                    + "&format=json&n=3&p=1&t=0&remoteplace=txt.yqq.song&platform=yqq.json";
-            JSONObject j = new JSONObject(get(url, 5000, 8000));
-            JSONObject data = j.optJSONObject("data");
-            JSONObject song = data == null ? null : data.optJSONObject("song");
-            JSONArray list = song == null ? null : song.optJSONArray("list");
-            if (list == null) return null;
-            for (int i = 0; i < list.length(); i++) {
-                JSONObject o = list.optJSONObject(i);
-                if (o == null) continue;
-                String mid = o.optString("albummid", "");
-                if (mid == null || mid.trim().isEmpty()) {
-                    JSONObject al = o.optJSONObject("album");
-                    if (al != null) mid = al.optString("mid", al.optString("albummid", ""));
+            String firstArtist = "";
+            if (!ar.isEmpty()) {
+                firstArtist = ar.split("&|/|,|，|、|\\bfeat\\b|\\bft\\b|×")[0].trim();
+            }
+            String shortTitle = t.replaceAll("[（(\\[【][^)）\\]】]*[)）\\]】]", "").trim();
+            if (shortTitle.isEmpty()) shortTitle = t;
+            java.util.LinkedHashSet<String> terms = new java.util.LinkedHashSet<>();
+            if (!ar.isEmpty()) terms.add(t + " " + ar);
+            if (!ar.isEmpty() && !shortTitle.equals(t)) terms.add(shortTitle + " " + ar);
+            if (!firstArtist.isEmpty()) terms.add(t + " " + firstArtist);
+            if (!firstArtist.isEmpty() && !shortTitle.equals(t)) terms.add(shortTitle + " " + firstArtist);
+            terms.add(shortTitle);
+            if (!t.equals(shortTitle)) terms.add(t);
+            for (String term : terms) {
+                String url = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?w=" + enc(term)
+                        + "&format=json&n=5&p=1&t=0&remoteplace=txt.yqq.song&platform=yqq.json";
+                String body;
+                try {
+                    body = get(url, 5000, 8000, UA_COVER, REF_QQ);
+                } catch (Throwable e) {
+                    continue;
                 }
-                if (mid != null && !mid.trim().isEmpty()) {
-                    return "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + mid.trim() + ".jpg";
+                if (body == null || !body.trim().startsWith("{")) continue;
+                JSONObject j = new JSONObject(body);
+                JSONObject data = j.optJSONObject("data");
+                JSONObject song = data == null ? null : data.optJSONObject("song");
+                JSONArray list = song == null ? null : song.optJSONArray("list");
+                if (list == null) continue;
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject o = list.optJSONObject(i);
+                    if (o == null) continue;
+                    String mid = o.optString("albummid", "");
+                    if (!validAlbumMid(mid)) {
+                        JSONObject al = o.optJSONObject("album");
+                        String alt = al == null ? "" : al.optString("mid", al.optString("albummid", ""));
+                        if (validAlbumMid(alt)) mid = alt;
+                    }
+                    if (validAlbumMid(mid)) {
+                        return "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + mid.trim() + ".jpg";
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -299,10 +387,18 @@ final class OnlineApi {
         if (kw.isEmpty()) return out;
         if (limit <= 0) limit = 20;
         if (limit > 50) limit = 50;
+        // 第一轮：MusicFree 协议下，搜索优先走已启用的 MusicFree 插件；全部失败才回退原搜索
+        if (MusicFreeManager.isMode()) {
+            try {
+                List<Song> mf = MusicFreeManager.searchAll(kw, limit);
+                if (mf != null && !mf.isEmpty()) return mf;
+            } catch (Throwable ignored) {
+            }
+        }
         String url = "https://itunes.apple.com/search?term=" + enc(kw)
                 + "&media=music&entity=song&limit=" + limit;
         try {
-            String body = get(url, 7000, 12000);
+            String body = get(url, 3500, 5500);
             JSONObject j = new JSONObject(body);
             JSONArray arr = j.optJSONArray("results");
             if (arr == null) return out;
@@ -605,6 +701,11 @@ final class OnlineApi {
         return out;
     }
 
+    /** 第六十五轮：榜单方格封面预览只取少量歌曲，不补拉热歌榜（原来 limit=3 仍会顺带拉 500 首热歌）。 */
+    static List<Song> chartNeteaseBrief(String playlistId, String sourceName, int limit) {
+        return chartNeteaseInner(playlistId, sourceName, limit);
+    }
+
     private static List<Song> chartNeteaseInner(String playlistId, String sourceName, int limit) {
         List<Song> out = new ArrayList<>();
         try {
@@ -642,6 +743,7 @@ final class OnlineApi {
                         s.coverUrl = pic.isEmpty() ? null : pic;
                     }
                     s.durationMs = o.optLong("dt", 0);
+                    s.playCount = Math.max(0, o.optLong("pop", o.optLong("popularity", o.optLong("score", 0))));
                     long id = o.optLong("id", 0);
                     if (id == 0) id = Math.abs((s.title + s.artist).hashCode());
                     s.id = Song.onlineId(id);
@@ -679,6 +781,11 @@ final class OnlineApi {
         int max = Math.max(1, Math.min(500, limit));
         if (out.size() > max) return new ArrayList<>(out.subList(0, max));
         return out;
+    }
+
+    /** 第六十五轮：榜单方格封面预览只取少量歌曲，不触发「不足 200 用热歌/新歌补足」的整榜拉取。 */
+    static List<Song> chartQQBrief(String topId, String sourceName, int limit) {
+        return chartQQPages(topId, sourceName, limit);
     }
 
     /** 小扣榜单分页抓取：接口 song_begin 可翻页，每页 100，最多 500 首，并按歌名+歌手去重。 */
@@ -746,31 +853,43 @@ final class OnlineApi {
         return out;
     }
 
-    /** 小扣榜单歌曲数量（与正式抓取一致，按分页及补足后的实际数量返回，上限 500）。 */
+    /** 小扣榜单歌曲数量（第六十五轮改为轻量请求：song_num=1，只读 total_song_num，不再整榜拉取）。 */
     static int chartQQCount(String topId) {
         try {
-            return chartQQ(topId, "", 500).size();
+            String url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?topid=" + enc(topId)
+                    + "&format=json&page=detail&num=1&song_begin=0&song_num=1&needNewCode=1&platform=yqq.json";
+            String body = get(url, 8000, 12000, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "https://y.qq.com/");
+            JSONObject j = new JSONObject(extractJson(body));
+            int n = j.optInt("total_song_num", 0);
+            if (n <= 0) n = j.optInt("cur_song_num", 0);
+            return Math.max(0, Math.min(500, n));
         } catch (Throwable e) {
             return 0;
         }
     }
 
-    /* 旧版单页计数实现已替换为与 chartQQ 分页逻辑一致的数量统计。 */
-
     /** 小钩榜单（rankid：8888=TOP500），分页抓取最高 500 首。 */
     static List<Song> chartKugou(String rankId, String sourceName) {
+        return chartKugou(rankId, sourceName, 500);
+    }
+
+    /** 小钩榜单按数量上限抓取（封面预览 limit=3 时只请求 1 页 3 首，不再固定拉 5 页 500 首）。 */
+    static List<Song> chartKugou(String rankId, String sourceName, int limit) {
         List<Song> out = new ArrayList<>();
         try {
-            for (int page = 1; page <= 5 && out.size() < 500; page++) {
+            int lim = Math.max(1, Math.min(500, limit));
+            int pageSize = Math.min(100, lim);
+            int maxPage = (lim + pageSize - 1) / pageSize;
+            for (int page = 1; page <= maxPage && out.size() < lim; page++) {
                 String url = "https://mobiles.kugou.com/api/v3/rank/song?rankid=" + enc(rankId)
-                        + "&page=" + page + "&pagesize=100&plat=0&version=8000";
+                        + "&page=" + page + "&pagesize=" + pageSize + "&plat=0&version=8000";
                 String body = get(url, 8000, 15000, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "https://www.kugou.com/");
                 JSONObject j = new JSONObject(extractJson(body));
                 JSONObject data = j.optJSONObject("data");
                 JSONArray arr = data == null ? null : data.optJSONArray("info");
                 if (arr == null || arr.length() == 0) break;
                 int before = out.size();
-                for (int i = 0; i < arr.length() && out.size() < 500; i++) {
+                for (int i = 0; i < arr.length() && out.size() < lim; i++) {
                     try {
                         JSONObject o = arr.optJSONObject(i);
                         if (o == null) continue;

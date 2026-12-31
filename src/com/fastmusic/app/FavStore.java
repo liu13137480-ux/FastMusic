@@ -20,6 +20,8 @@ import java.util.Set;
  */
 final class FavStore {
     private static final String PREF = "fastmusic_fav_online";
+    /** 第六十五轮：在线收藏内存缓存，isFav 变 O(1)，不再每行重新解析整段 JSON。 */
+    private static Map<Long, Song> onlineCache;
 
     private FavStore() {
     }
@@ -64,24 +66,28 @@ final class FavStore {
         return out;
     }
 
-    private static Map<Long, Song> loadOnlineMap(Context ctx) {
+    private static synchronized Map<Long, Song> loadOnlineMap(Context ctx) {
+        if (onlineCache != null) return onlineCache;
         Map<Long, Song> out = new LinkedHashMap<>();
         try {
             String raw = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("songs", "");
-            if (raw == null || raw.trim().isEmpty()) return out;
-            JSONArray arr = new JSONArray(raw);
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.optJSONObject(i);
-                if (o == null) continue;
-                Song s = PlaylistStore.fromJson(o);
-                if (s != null) out.put(s.id, s);
+            if (raw != null && !raw.trim().isEmpty()) {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Song s = PlaylistStore.fromJson(o);
+                    if (s != null) out.put(s.id, s);
+                }
             }
         } catch (Throwable ignored) {
         }
-        return out;
+        onlineCache = out;
+        return onlineCache;
     }
 
-    private static void saveOnlineMap(Context ctx, Map<Long, Song> map) {
+    private static synchronized void saveOnlineMap(Context ctx, Map<Long, Song> map) {
+        onlineCache = map;
         try {
             JSONArray arr = new JSONArray();
             for (Song s : map.values()) {

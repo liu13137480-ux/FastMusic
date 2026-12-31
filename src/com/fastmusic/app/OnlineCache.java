@@ -30,7 +30,12 @@ final class OnlineCache {
     private OnlineCache() {
     }
 
+    private static volatile File ROOT_CACHE;
+    private static volatile File AUDIO_DIR_CACHE;
+
     private static File root(Context ctx) {
+        File cached = ROOT_CACHE;
+        if (cached != null) return cached;
         File base = null;
         try {
             base = ctx.getApplicationContext().getExternalFilesDir("OnlineCache");
@@ -38,6 +43,7 @@ final class OnlineCache {
         }
         if (base == null) base = new File(ctx.getApplicationContext().getFilesDir(), "online_cache");
         if (!base.exists()) base.mkdirs();
+        ROOT_CACHE = base;
         return base;
     }
 
@@ -47,8 +53,13 @@ final class OnlineCache {
         return d;
     }
 
+    /** 第六十五轮：audioDir 结果缓存，恢复列表时每首歌都要查缓存，避免反复 exists/mkdirs 系统调用。 */
     static File audioDir(Context ctx) {
-        return sub(ctx, "audio");
+        File d = AUDIO_DIR_CACHE;
+        if (d != null) return d;
+        d = sub(ctx, "audio");
+        AUDIO_DIR_CACHE = d;
+        return d;
     }
 
     static File hlsDir(Context ctx) {
@@ -85,17 +96,22 @@ final class OnlineCache {
         return new File(audioDir(ctx), audioKey(s) + ".audio");
     }
 
-    /** 已完整缓存的音频文件；命中时更新播放次数（最常听的更晚被清理）。 */
+    /** 已完整缓存的音频文件（只读判断，不写盘；LRU 时间戳在真正播放命中时由 PlaybackService 更新）。 */
     static File cachedAudio(Context ctx, Song s) {
         try {
             File f = audioFile(ctx, s);
-            if (f.exists() && f.isFile() && f.length() > 0) {
-                f.setLastModified(System.currentTimeMillis());
-                return f;
-            }
+            if (f.exists() && f.isFile() && f.length() > 0) return f;
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    /** 播放命中整曲缓存时更新访问时间（后台线程调用，切换页面/恢复列表时不再每首写盘）。 */
+    static void touchCached(File f) {
+        try {
+            if (f != null && f.exists()) f.setLastModified(System.currentTimeMillis());
+        } catch (Throwable ignored) {
+        }
     }
 
     static void touchPlay(Context ctx, Song s) {
@@ -107,6 +123,53 @@ final class OnlineCache {
             sp.edit().putInt("plays_" + key, n).putLong("last_" + key, System.currentTimeMillis()).apply();
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 第五十四轮：清除某首歌的整曲音频与 HLS 缓存（手动切换播放音质后避免继续命中旧码率缓存）。 */
+    static void clearSongCache(Context ctx, Song s) {
+        if (ctx == null || s == null) return;
+        try {
+            String key = audioKey(s);
+            File af = new File(audioDir(ctx), key + ".audio");
+            if (af.exists()) af.delete();
+            File pf = new File(audioDir(ctx), key + ".part");
+            if (pf.exists()) pf.delete();
+            File of = new File(audioDir(ctx), key + ".owner");
+            if (of.exists()) of.delete();
+            deleteRecursive(new File(hlsDir(ctx), key));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // 第六十一轮：整曲缓存的来源标记（手动锁定的音源标识），用于判断已有整曲缓存是否来自锁定音源
+    static boolean cacheOwnedBy(Context ctx, Song s, String tag) {
+        if (ctx == null || s == null || tag == null || tag.isEmpty()) return false;
+        try {
+            File f = new File(audioDir(ctx), audioKey(s) + ".owner");
+            if (!f.exists() || f.length() <= 0) return false;
+            byte[] d = readAll(f);
+            return d != null && tag.equals(new String(d, "UTF-8"));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static void setCacheOwner(Context ctx, Song s, String tag) {
+        if (ctx == null || s == null) return;
+        try {
+            File f = new File(audioDir(ctx), audioKey(s) + ".owner");
+            writeAtomic(f, (tag == null ? "" : tag).getBytes("UTF-8"));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] list = f.listFiles();
+        if (list != null) {
+            for (File c : list) deleteRecursive(c);
+        }
+        f.delete();
     }
 
     /**

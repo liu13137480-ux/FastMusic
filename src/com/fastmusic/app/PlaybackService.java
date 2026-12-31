@@ -12,6 +12,13 @@ import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.media.audiofx.BassBoost;
+import android.media.audiofx.DynamicsProcessing;
+import android.media.audiofx.EnvironmentalReverb;
+import android.media.audiofx.Equalizer;
+import android.media.audiofx.LoudnessEnhancer;
+import android.media.audiofx.PresetReverb;
+import android.media.audiofx.Virtualizer;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Build;
@@ -64,12 +71,22 @@ public class PlaybackService extends Service {
     private final Random rnd = new Random();
 
     private MediaPlayer player;
+    // ---- 音效（第四十六轮恢复）：均衡器 / 低音增强 / 环绕 / 混响 / 压限器 ----
+    private BassBoost fxBass;
+    private DynamicsProcessing fxDyn;
+    private Equalizer fxEq;
+    private LoudnessEnhancer fxLoud;
+    private PresetReverb fxReverb;
+    private EnvironmentalReverb fxReverbV3;
+    private Virtualizer fxVirt;
+    private int fxSessionId = -1;
     private SessionBridge sessionBridge;
     private AudioManager audioManager;
     private Object focusRequest;
         private int consecutiveMiss = 0;
     private int index = -1;
     private int mode = MODE_LOOP;
+    private final ArrayList<Integer> shuffleHistory = new ArrayList<>();
     private boolean prepared;
     private boolean playing;
     private boolean pendingAutoPlay;
@@ -100,6 +117,24 @@ public class PlaybackService extends Service {
     private Prefs prefs;
     private BroadcastReceiver carSleepReceiver;
     private boolean carSleepDone = false;
+    /** 第五十四轮：播放页手动切换在线音质后，按所选档位重新匹配并续播到原进度。 */
+    private boolean forceQualityResolve = false;
+    private Song pendingSeekSong = null;
+    private long pendingSeekMs = 0L;
+    // ---- 第六十四轮：切歌/换源淡出淡入 + 音量（volScale 淡入淡出系数 × duckScale 音频焦点闪避系数）----
+    private float volScale = 1f;
+    private float duckScale = 1f;
+    private int fadeToken = 0;
+    private Runnable fadeRun;
+    /** true 表示正在淡出旧曲、马上切到新曲（期间忽略旧播放器的完成/错误回调）。 */
+    private boolean switchingOut = false;
+    /** 续播 seek 等待序号：新的一次 onPrepared 会让旧的 seek 回调失效。 */
+    private int seekWaitToken = 0;
+    // ---- 第八十四轮：当前歌曲起播后自动预匹配下一曲（播放链接 / 封面 / 歌词），随机与顺序模式都覆盖 ----
+    private int prefetchToken = 0;
+    private int plannedNextIndex = -1;
+    private SourceApi.Cancel prefetchCancel = null;
+    private final ExecutorService prefetchPool = Executors.newSingleThreadExecutor();
 
     private final AudioManager.OnAudioFocusChangeListener focusListener =
             new AudioManager.OnAudioFocusChangeListener() {
@@ -111,15 +146,11 @@ public class PlaybackService extends Service {
                             pause();
                         }
                     } else if (f == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                        if (player != null) try {
-                            player.setVolume(0.25f, 0.25f);
-                        } catch (Throwable ignored) {
-                        }
+                        duckScale = 0.25f;
+                        applyVolume();
                     } else if (f == AudioManager.AUDIOFOCUS_GAIN) {
-                        if (player != null) try {
-                            player.setVolume(1f, 1f);
-                        } catch (Throwable ignored) {
-                        }
+                        duckScale = 1f;
+                        applyVolume();
                         if (focusPaused) {
                             focusPaused = false;
                             play();
@@ -134,6 +165,7 @@ public class PlaybackService extends Service {
         INSTANCE = this;
         prefs = new Prefs(this);
         Zh.setEnabled(prefs.t2s());
+        ReadyStore.attach(this);
         mode = prefs.playMode();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         createChannel();
@@ -429,13 +461,18 @@ public class PlaybackService extends Service {
 
     void cycleMode() {
         mode = (mode + 1) % 3;
+        shuffleHistory.clear();
         if (prefs != null) prefs.setPlayMode(mode);
+        if (current != null) schedulePrefetchNext(loadToken);
         notifyState();
     }
 
     void setMode(int m) {
-        mode = ((m % 3) + 3) % 3;
+        int nm = ((m % 3) + 3) % 3;
+        if (nm != mode) shuffleHistory.clear();
+        mode = nm;
         if (prefs != null) prefs.setPlayMode(mode);
+        if (current != null) schedulePrefetchNext(loadToken);
         notifyState();
     }
 
@@ -445,6 +482,7 @@ public class PlaybackService extends Service {
         if (list == null || list.isEmpty()) return;
         queue.clear();
         queue.addAll(list);
+        shuffleHistory.clear();
         queueName = name == null || name.isEmpty() ? "本地音乐" : name;
         index = Math.max(0, Math.min(start, queue.size() - 1));
         // 第三十二轮：新队列不再清空/重置任何歌曲的匹配状态。
@@ -471,6 +509,8 @@ public class PlaybackService extends Service {
     private void stopOnFailure(final int token, final Song s, final String msg) {
         if (token != loadToken) return;
         cancelActiveResolve();
+        cancelFade();
+        switchingOut = false;
         preparing = false;
         resolving = false;
         prepared = false;
@@ -499,6 +539,8 @@ public class PlaybackService extends Service {
         prepareSeq++;
         cancelActiveResolve();
         MatchScheduler.cancel();
+        cancelFade();
+        switchingOut = false;
         preparing = false;
         prepared = false;
         playing = false;
@@ -516,20 +558,147 @@ public class PlaybackService extends Service {
     private void failMatchedAndStop(final int token, final Song s, final String msg) {
         if (token != loadToken) return;
         stopOnFailure(token, s, msg);
+        // 第五十六轮：匹配成功但实际播不了的直链（403/过期/坏链）不再复用——
+        // 清掉该曲直链缓存与负缓存，状态退回未匹配，下次点播放 / 再点这首歌都真正重新匹配
+        if (s != null && s.online) {
+            try {
+                SourceApi.clearNegative(s);
+            } catch (Throwable ignored) {
+            }
+            s.matchState = Song.MATCH_UNKNOWN;
+        }
         U.toast(getApplicationContext(), msg);
     }
 
+    /** 第六十四轮：切歌 / 换源入口。若旧曲正在出声，先约 140ms 淡出再释放旧播放器加载新曲，避免突然跳歌的爆音。 */
     private void loadCurrent(final boolean autoPlay) {
+        if (player != null && prepared && playing) {
+            switchingOut = true;
+            animateVolume(0f, 140, new Runnable() {
+                @Override
+                public void run() {
+                    if (!switchingOut) return;
+                    switchingOut = false;
+                    loadCurrentNow(autoPlay);
+                }
+            });
+            return;
+        }
+        switchingOut = false;
+        cancelFade();
+        loadCurrentNow(autoPlay);
+    }
+
+    private void cancelFade() {
+        fadeToken++;
+        if (fadeRun != null) {
+            try {
+                main.removeCallbacks(fadeRun);
+            } catch (Throwable ignored) {
+            }
+            fadeRun = null;
+        }
+    }
+
+    /** 把当前音量系数应用到当前播放器（淡入淡出与音频焦点闪避相乘）。 */
+    private void applyVolume() {
+        MediaPlayer p = player;
+        if (p == null) return;
+        float v = Math.max(0f, Math.min(1f, volScale * duckScale));
+        try {
+            p.setVolume(v, v);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 以 ~16ms 步进把音量从当前 volScale 平滑过渡到 target（smoothstep），结束后可选回调。 */
+    private void animateVolume(final float target, final int durationMs, final Runnable done) {
+        cancelFade();
+        final MediaPlayer p = player;
+        if (p == null) {
+            volScale = target;
+            if (done != null) {
+                try {
+                    done.run();
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
+        final int my = fadeToken;
+        final float from = volScale;
+        final long start = SystemClock.elapsedRealtime();
+        fadeRun = new Runnable() {
+            @Override
+            public void run() {
+                if (my != fadeToken) return;
+                MediaPlayer cur = player;
+                if (cur == null || cur != p) {
+                    fadeRun = null;
+                    return;
+                }
+                long t = SystemClock.elapsedRealtime() - start;
+                float k = durationMs <= 0 ? 1f : Math.min(1f, t / (float) durationMs);
+                float e = k * k * (3f - 2f * k);
+                volScale = from + (target - from) * e;
+                applyVolume();
+                if (k < 1f) {
+                    fadeRun = this;
+                    main.postDelayed(this, 16);
+                } else {
+                    volScale = target;
+                    applyVolume();
+                    fadeRun = null;
+                    if (done != null) {
+                        try {
+                            done.run();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        };
+        main.postDelayed(fadeRun, 16);
+    }
+
+    private void loadCurrentNow(final boolean autoPlay) {
         if (index < 0 || index >= queue.size()) return;
+        cancelPrefetch();
         if (prefs != null && prefs.rememberProgress() && current != null && player != null && prepared) {
             prefs.setLastPlay(songKey(current), position());
         }
+        cancelFade();
+        switchingOut = false;
+        volScale = 1f;
+        seekWaitToken++;
         releasePlayer();
         cancelActiveResolve();
         MatchScheduler.cancel();
         final int token = ++loadToken;
         prepareSeq++;
         current = queue.get(index);
+        // 第五十八轮：这首歌手动锁定过音源的话，不复用旧直链 / 旧缓存，统一走锁定音源解析
+        // 第六十一轮：整曲缓存也必须有锁定来源标记，旧的（其它音源缓存的）整曲缓存直接清掉，避免命中旧缓存绕过锁定
+        if (current != null && current.online) {
+            try {
+                SourceApi.LockInfo lk = SourceApi.getLock(getApplicationContext(), current);
+                if (lk != null) {
+                    current.resolvedUri = null;
+                    current.resolvedAt = 0L;
+                    current.resolvedQuality = null;
+                    if (current.matchState == Song.MATCH_READY) current.matchState = Song.MATCH_UNKNOWN;
+                    SourceApi.clearNegative(current);
+                    if (!OnlineCache.cacheOwnedBy(getApplicationContext(), current, SourceApi.lockTag(lk))) {
+                        OnlineCache.clearSongCache(getApplicationContext(), current);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (pendingSeekSong != null && pendingSeekSong != current) {
+            pendingSeekSong = null;
+            pendingSeekMs = 0L;
+        }
         preparing = current != null && current.online;
         resolving = false;
         MainQueueStore.save(getApplicationContext(), queueName, index, queue);
@@ -541,18 +710,22 @@ public class PlaybackService extends Service {
                     && System.currentTimeMillis() - current.resolvedAt < 10 * 60 * 1000L;
             // 第三十二轮：已匹配成功的歌曲（绿色√）不清状态、不自动重新匹配；直链过期也先继续用，播放失败再标失败
             if (!fresh && current.matchState != Song.MATCH_READY) {
-                // 之前匹配成功过（内存缓存命中）直接复用直链，不重新匹配
-                String cached = SourceApi.cachedUrl(current, prefs);
+                // 之前匹配成功过（内存缓存命中）直接复用直链，不重新匹配；
+                // 第五十四轮：刚手动切换音质时只复用新档位的缓存，不回退到其它档位
+                String cached = forceQualityResolve ? SourceApi.cachedUrlForQuality(current, prefs) : SourceApi.cachedUrl(current, prefs);
                 if (cached != null && cached.startsWith("http")) {
                     current.resolvedUri = cached;
                     current.resolvedAt = System.currentTimeMillis();
                     if (current.matchState != Song.MATCH_READY) current.matchState = Song.MATCH_READY;
+                    current.resolvedQuality = SourceApi.cachedQuality(current, prefs);
                     MatchScheduler.rememberReady(current);
                 } else {
                     current.resolvedUri = null;
                     current.resolvedAt = 0;
+                    current.resolvedQuality = null;
                 }
             }
+            forceQualityResolve = false;
         }
         prepared = false;
         playing = false;
@@ -586,10 +759,12 @@ public class PlaybackService extends Service {
                             // 1) 已完整缓存（歌曲音频）：直接本地播放，无需联网
                             File cached = OnlineCache.cachedAudio(app, target);
                             if (cached != null) {
+                                OnlineCache.touchCached(cached);
                                 found = Uri.fromFile(cached).toString();
                                 OnlineCache.touchPlay(app, target);
                                 if (target.needsMatch()) {
                                     target.matchState = Song.MATCH_READY;
+                                    ReadyStore.mark(target);
                                     setMatchStatus("匹配成功 · 已缓存音频，直接播放", true);
                                 }
                                 Log.d(TAG, "online cache hit title=" + target.titleText());
@@ -602,6 +777,7 @@ public class PlaybackService extends Service {
                                 if (readyUrl) {
                                     found = target.resolvedUri;
                                     target.matchState = Song.MATCH_READY;
+                                    if (target.resolvedQuality == null) target.resolvedQuality = SourceApi.cachedQuality(target, prefs);
                                     setMatchStatus("匹配成功 · 预匹配音源已就绪", true);
                                     Log.d(TAG, "use pre-matched source title=" + target.titleText());
                                 } else if (target.matchState != Song.MATCH_FAILED) {
@@ -632,9 +808,11 @@ public class PlaybackService extends Service {
                                         target.resolvedUri = url;
                                         target.resolvedAt = System.currentTimeMillis();
                                         target.matchState = Song.MATCH_READY;
+                                        target.resolvedQuality = SourceApi.cachedQuality(target, prefs);
                                         MatchScheduler.rememberReady(target);
                                     } else {
                                         target.matchState = Song.MATCH_FAILED;
+                                        target.resolvedQuality = null;
                                         setMatchStatus("匹配失败，点击播放重试", false);
                                     }
                                 }
@@ -663,6 +841,107 @@ public class PlaybackService extends Service {
             }
         });
         loadLyricsAndCover(current, token);
+        schedulePrefetchNext(token);
+    }
+
+    private void cancelPrefetch() {
+        prefetchToken++;
+        plannedNextIndex = -1;
+        SourceApi.Cancel c = prefetchCancel;
+        prefetchCancel = null;
+        if (c != null) {
+            try { c.cancel(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 第八十四轮：确定下一曲（顺序=下一首；随机=提前抽中的那一首，next() 会复用同一首），并预匹配直链/封面/歌词。 */
+    private void schedulePrefetchNext(final int token) {
+        cancelPrefetch();
+        if (queue.size() <= 1 || index < 0 || index >= queue.size() || mode == MODE_ONE) return;
+        int nextIdx;
+        if (mode == MODE_SHUFFLE) {
+            if (queue.size() <= 1) return;
+            do {
+                nextIdx = rnd.nextInt(queue.size());
+            } while (nextIdx == index);
+        } else {
+            nextIdx = (index + 1) % queue.size();
+        }
+        if (nextIdx < 0 || nextIdx == index) return;
+        plannedNextIndex = nextIdx;
+        final Song target = queue.get(nextIdx);
+        final int gen = ++prefetchToken;
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (token != loadToken || gen != prefetchToken || target == null || target == current) return;
+                prefetchOne(target, gen, token);
+            }
+        }, 1200L);
+    }
+
+    private void prefetchOne(final Song target, final int gen, final int token) {
+        prefetchPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (token != loadToken || gen != prefetchToken) return;
+                final Context app = getApplicationContext();
+                // 1) 封面 + 歌词：CoverLoader / OnlineApi 内部自带内存和磁盘缓存，这里提前暖缓存，切歌时直接命中
+                try {
+                    CoverLoader.load(app, target);
+                } catch (Throwable ignored) {
+                }
+                if (token != loadToken || gen != prefetchToken) return;
+                try {
+                    if ((prefs == null || prefs.onlineLyrics()) && OnlineApi.isNetworkAvailable(app)) {
+                        OnlineApi.fetchLyrics(app, target, target.durationMs);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (token != loadToken || gen != prefetchToken) return;
+                // 2) 播放直链：只预匹配在线歌曲；本地歌曲已有文件路径
+                if (!target.online || !target.needsMatch()) return;
+                try {
+                    if (OnlineCache.cachedAudio(app, target) != null) {
+                        target.matchState = Song.MATCH_READY;
+                        return;
+                    }
+                } catch (Throwable ignored) {
+                }
+                long now = System.currentTimeMillis();
+                boolean fresh = target.resolvedUri != null && target.resolvedUri.startsWith("http")
+                        && now - target.resolvedAt < 10 * 60 * 1000L;
+                if (fresh) {
+                    target.matchState = Song.MATCH_READY;
+                    return;
+                }
+                String cached = prefs == null ? null : SourceApi.cachedUrl(target, prefs);
+                if (cached != null && cached.startsWith("http")) {
+                    target.resolvedUri = cached;
+                    target.resolvedAt = now;
+                    target.resolvedQuality = SourceApi.cachedQuality(target, prefs);
+                    target.matchState = Song.MATCH_READY;
+                    MatchScheduler.rememberReady(target);
+                    return;
+                }
+                SourceApi.Cancel cancel = new SourceApi.Cancel();
+                prefetchCancel = cancel;
+                String url = null;
+                try {
+                    url = SourceApi.resolveFastest(target, prefs, app, null, cancel);
+                } catch (Throwable ignored) {
+                }
+                if (prefetchCancel == cancel) prefetchCancel = null;
+                if (token != loadToken || gen != prefetchToken || cancel.isCancelled()) return;
+                if (url != null && url.startsWith("http")) {
+                    target.resolvedUri = url;
+                    target.resolvedAt = System.currentTimeMillis();
+                    target.resolvedQuality = SourceApi.cachedQuality(target, prefs);
+                    target.matchState = Song.MATCH_READY;
+                    MatchScheduler.rememberReady(target);
+                }
+            }
+        });
     }
 
     /** 在主线创建 MediaPlayer 并准备播放（本地文件 / content Uri / 在线 http(s) 直链通用）。 */
@@ -671,6 +950,13 @@ public class PlaybackService extends Service {
         try {
             final MediaPlayer mp = new MediaPlayer();
             AudioCompat.applyAttrs(mp);
+            // 第六十四轮：自动播放时从静音准备，onPrepared 后再淡入，避免首帧爆音
+            volScale = autoPlay ? 0f : 1f;
+            try {
+                float iv = Math.max(0f, Math.min(1f, volScale * duckScale));
+                mp.setVolume(iv, iv);
+            } catch (Throwable ignored) {
+            }
             String playUrl = (s.resolvedUri != null && !s.resolvedUri.isEmpty()
                     && (s.resolvedUri.startsWith("file://")
                     || (s.resolvedUri.startsWith("http") && (System.currentTimeMillis() - s.resolvedAt < 10 * 60 * 1000L
@@ -688,11 +974,12 @@ public class PlaybackService extends Service {
             mp.setDataSource(PlaybackService.this, Uri.parse(playUrl));
                     mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override
-                        public void onPrepared(MediaPlayer p) {
+                        public void onPrepared(final MediaPlayer p) {
                             if (token != loadToken) return;
                             preparing = false;
                             resolving = false;
                             prepared = true;
+                            applyFx(p);
                             pendingAutoPlay = false;
                             prepareSeq++;
                             prepareRetryCount = 0;
@@ -700,41 +987,95 @@ public class PlaybackService extends Service {
                             int d = p.getDuration();
                             if (d > 0) durationMs = d;
                             long startPos = 0L;
+                            boolean needSeek = false;
                             // 记忆播放进度：同一首歌再次播放时自动回到上次位置
                             if (prefs != null && prefs.rememberProgress()
                                     && songKey(s).equals(prefs.lastPlayKey())) {
                                 long lp = prefs.lastPlayPos();
                                 if (lp > 1500L && (d <= 0 || lp < d - 3000L)) {
-                                    try {
-                                        p.seekTo((int) lp);
-                                        startPos = lp;
-                                    } catch (Throwable ignored) {
-                                    }
+                                    startPos = lp;
+                                    needSeek = true;
+                                }
+                            }
+                            // 第五十四/五十八轮：手动切换音质 / 锁定音源重新起播时，续播到切换前的进度
+                            if (pendingSeekSong == s) {
+                                long ps = pendingSeekMs;
+                                pendingSeekSong = null;
+                                pendingSeekMs = 0L;
+                                if (ps > 0L && (d <= 0 || ps < d - 1500L)) {
+                                    startPos = ps;
+                                    needSeek = true;
                                 }
                             }
                             anchorClock(startPos);
-                            if (autoPlay) {
-                                requestFocus();
-                                try {
-                                    p.start();
-                                } catch (Throwable ignored) {
+                            if (!autoPlay) {
+                                if (needSeek) {
+                                    try {
+                                        p.seekTo((int) startPos);
+                                    } catch (Throwable ignored) {
+                                    }
                                 }
-                                playing = true;
-                                long nowPlay = SystemClock.elapsedRealtime();
-                                playStartedAt = nowPlay;
-                                lastProgressAt = nowPlay;
-                                lastProgressPos = startPos;
-                                anchorClock(startPos);
-                                startForegroundNow();
+                                volScale = 1f;
+                                applyVolume();
+                                updateSession();
+                                notifyState();
+                                return;
                             }
-                            updateSession();
-                            notifyState();
+                            requestFocus();
+                            // 第六十四轮：先 seek 定位完成再 start，再短淡入；避免「seek 还没完成就开播」在续播开头产生爆音/杂音
+                            final boolean doSeek = needSeek;
+                            final long seekPos = startPos;
+                            final int mySeek = ++seekWaitToken;
+                            final boolean[] started = {false};
+                            final Runnable startOnce = new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (started[0] || token != loadToken || p != player || !prepared) return;
+                                    started[0] = true;
+                                    try {
+                                        p.start();
+                                    } catch (Throwable ignored) {
+                                    }
+                                    playing = true;
+                                    long nowPlay = SystemClock.elapsedRealtime();
+                                    playStartedAt = nowPlay;
+                                    lastProgressAt = nowPlay;
+                                    lastProgressPos = seekPos;
+                                    anchorClock(seekPos);
+                                    startForegroundNow();
+                                    // 起播淡入：0 → 1（约 320ms）
+                                    volScale = 0f;
+                                    applyVolume();
+                                    animateVolume(1f, 320, null);
+                                    updateSession();
+                                    notifyState();
+                                }
+                            };
+                            if (doSeek) {
+                                try {
+                                    p.setOnSeekCompleteListener(new MediaPlayer.OnSeekCompleteListener() {
+                                        @Override
+                                        public void onSeekComplete(MediaPlayer mp) {
+                                            if (mp != p || mySeek != seekWaitToken || token != loadToken) return;
+                                            main.post(startOnce);
+                                        }
+                                    });
+                                    p.seekTo((int) seekPos);
+                                } catch (Throwable e) {
+                                    main.postDelayed(startOnce, 60);
+                                }
+                                // 兜底：个别解码器不回调 OnSeekComplete，最多等 ~650ms 后照常开播
+                                main.postDelayed(startOnce, 650);
+                            } else {
+                                startOnce.run();
+                            }
                         }
                     });
                     mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
                         @Override
                         public void onCompletion(MediaPlayer p) {
                             if (token != loadToken) return;
+                            if (switchingOut) return;
                             anchorClock(0);
                             if (prefs != null && current != null) prefs.setLastPlay(songKey(current), 0L);
                             next(true);
@@ -746,6 +1087,7 @@ public class PlaybackService extends Service {
                             Log.w(TAG, "播放失败 what=" + what + " extra=" + extra
                                     + " title=" + (current != null ? current.title : ""));
                             if (token != loadToken) return true;
+                            if (switchingOut) return true;
                             prepared = false;
                             playing = false;
                             failMatchedAndStop(token, s, "播放失败，点击播放重试");
@@ -754,6 +1096,7 @@ public class PlaybackService extends Service {
                     });
                     player = mp;
                     mp.prepareAsync();
+                    applyFx(mp);
                     // 播放准备超过 5 秒：提示匹配失败并停在当前歌曲，等用户点击重试（不再自动切下一首）
                     final int seq = ++prepareSeq;
                     main.postDelayed(new Runnable() {
@@ -876,15 +1219,86 @@ public class PlaybackService extends Service {
                 SourceApi.clearNegative(s);
             }
         }
-        prepared = false;
-        playing = false;
         pendingAutoPlay = true;
         loadCurrent(true);
         if (msg != null && !msg.isEmpty()) setMatchStatus(msg, false);
     }
 
+    /**
+     * 第五十四轮：播放页手动选择在线歌曲的播放音质。
+     * 保存为优先音质档位，清掉旧档位的整曲缓存，按新档位重新匹配音源并从当前进度继续播放。
+     */
+    void switchOnlineQuality(int qualityPref) {
+        if (current == null || prefs == null || !current.online) return;
+        final Song s = current;
+        int q = Math.max(0, Math.min(4, qualityPref));
+        prefs.setAudioQuality(q);
+        long pos = position();
+        Log.d(TAG, "switch online quality pref=" + q + " pos=" + pos + " title=" + s.titleText());
+        try {
+            OnlineCache.clearSongCache(getApplicationContext(), s);
+        } catch (Throwable ignored) {
+        }
+        SourceApi.clearNegative(s);
+        MatchScheduler.forget(s);
+        s.resolvedUri = null;
+        s.resolvedAt = 0L;
+        s.resolvedQuality = null;
+        if (s.needsMatch()) s.matchState = Song.MATCH_UNKNOWN;
+        pendingSeekSong = s;
+        pendingSeekMs = Math.max(0L, pos);
+        forceQualityResolve = true;
+        pendingAutoPlay = true;
+        loadCurrent(true);
+        setMatchStatus("正在切换音质…", false);
+    }
+
+    /** 第五十八轮：手动匹配点「锁定」后，如果锁定的正是当前播放的歌，立即按锁定音源从当前进度重播。 */
+    void applyLockedMatch(Song s) {
+        if (s == null || prefs == null) return;
+        if (current == null || !current.online) {
+            Log.d(TAG, "apply locked match skipped (not playing) title=" + s.titleText());
+            return;
+        }
+        boolean same = current == s
+                || (current.titleText().equalsIgnoreCase(s.titleText())
+                && current.artistText().equalsIgnoreCase(s.artistText()));
+        if (!same) {
+            Log.d(TAG, "apply locked match skipped (not current) title=" + s.titleText());
+            return;
+        }
+        long pos = position();
+        Log.d(TAG, "apply locked match title=" + s.titleText());
+        try {
+            OnlineCache.clearSongCache(getApplicationContext(), s);
+            OnlineCache.clearSongCache(getApplicationContext(), current);
+        } catch (Throwable ignored) {
+        }
+        SourceApi.clearNegative(s);
+        MatchScheduler.forget(s);
+        s.resolvedUri = null;
+        s.resolvedAt = 0L;
+        s.resolvedQuality = null;
+        if (s.needsMatch()) s.matchState = Song.MATCH_UNKNOWN;
+        current.resolvedUri = null;
+        current.resolvedAt = 0L;
+        current.resolvedQuality = null;
+        pendingSeekSong = current;
+        pendingSeekMs = Math.max(0L, pos);
+        pendingAutoPlay = true;
+        loadCurrent(true);
+        setMatchStatus("正在使用锁定音源…", false);
+    }
+
     void play() {
         if (preparing) return;
+        if (switchingOut) {
+            // 正在切歌淡出阶段点了播放：取消淡出，直接开始加载新曲
+            cancelFade();
+            switchingOut = false;
+            loadCurrentNow(true);
+            return;
+        }
         if (current == null) {
             if (!queue.isEmpty()) {
                 index = Math.max(0, index);
@@ -894,6 +1308,9 @@ public class PlaybackService extends Service {
         }
         if (player != null && prepared) {
             requestFocus();
+            cancelFade();
+            volScale = 1f;
+            applyVolume();
             long base = rawPosition();
             if (base <= 0) base = clockPosMs;
             anchorClock(base);
@@ -935,8 +1352,18 @@ public class PlaybackService extends Service {
     }
 
     void pause() {
+        if (switchingOut) {
+            // 切歌淡出阶段点了暂停：取消淡出，加载新曲但不自动播放
+            cancelFade();
+            switchingOut = false;
+            loadCurrentNow(false);
+            return;
+        }
         if (player != null && prepared && playing) {
             // 播放中暂停时也停掉后台附近歌曲的匹配，避免继续占用音源
+            cancelFade();
+            volScale = 1f;
+            applyVolume();
             MatchScheduler.cancel();
             long cur = rawPosition();
             if (cur <= 0) cur = position();
@@ -992,15 +1419,26 @@ public class PlaybackService extends Service {
             if (!playing) play();
             return;
         }
-        if (auto && mode == MODE_SHUFFLE && queue.size() > 1) {
+        // 第四十七轮：随机播放对「手动下一首 / 自动播完 / 通知栏下一首」全部生效（之前只有 auto 才随机，点随机按钮后切歌仍是顺序，看起来像失效）
+        if (mode == MODE_SHUFFLE && queue.size() > 1) {
             int n;
-            do {
-                n = rnd.nextInt(queue.size());
-            } while (n == index);
+            // 第八十四轮：优先使用已经预匹配好的下一曲，避免随机模式下预匹配的歌曲和实际切到的下一首不一致
+            if (plannedNextIndex >= 0 && plannedNextIndex < queue.size() && plannedNextIndex != index) {
+                n = plannedNextIndex;
+            } else {
+                do {
+                    n = rnd.nextInt(queue.size());
+                } while (n == index);
+            }
+            if (index >= 0) {
+                if (shuffleHistory.size() >= 200) shuffleHistory.remove(0);
+                shuffleHistory.add(index);
+            }
             index = n;
         } else {
             index = (index + 1) % queue.size();
         }
+        plannedNextIndex = -1;
         loadCurrent(true);
     }
 
@@ -1008,6 +1446,19 @@ public class PlaybackService extends Service {
         if (queue.isEmpty()) return;
         if (position() > 3000) {
             seekTo(0);
+            return;
+        }
+        if (mode == MODE_SHUFFLE && queue.size() > 1) {
+            if (!shuffleHistory.isEmpty()) {
+                index = shuffleHistory.remove(shuffleHistory.size() - 1);
+            } else {
+                int n;
+                do {
+                    n = rnd.nextInt(queue.size());
+                } while (n == index);
+                index = n;
+            }
+            loadCurrent(true);
             return;
         }
         index = (index - 1 + queue.size()) % queue.size();
@@ -1171,6 +1622,8 @@ public class PlaybackService extends Service {
     }
 
     private void releasePlayer() {
+        cancelFade();
+        releaseFx();
         if (player != null) {
             try {
                 player.reset();
@@ -1181,6 +1634,251 @@ public class PlaybackService extends Service {
             } catch (Throwable ignored) {
             }
             player = null;
+        }
+    }
+
+    // ==================== 音效（第四十六轮恢复） ====================
+
+    /** 音效设置变化后立即重新应用到当前播放器。 */
+    public void refreshFx() {
+        MediaPlayer mp = player;
+        if (mp != null) applyFx(mp);
+    }
+
+    private void releaseFx() {
+        fxSessionId = -1;
+        if (fxEq != null) {
+            try {
+                fxEq.release();
+            } catch (Throwable ignored) {
+            }
+            fxEq = null;
+        }
+        if (fxBass != null) {
+            try {
+                fxBass.release();
+            } catch (Throwable ignored) {
+            }
+            fxBass = null;
+        }
+        if (fxVirt != null) {
+            try {
+                fxVirt.release();
+            } catch (Throwable ignored) {
+            }
+            fxVirt = null;
+        }
+        if (fxReverb != null) {
+            try {
+                fxReverb.release();
+            } catch (Throwable ignored) {
+            }
+            fxReverb = null;
+        }
+        if (fxReverbV3 != null) {
+            try {
+                fxReverbV3.release();
+            } catch (Throwable ignored) {
+            }
+            fxReverbV3 = null;
+        }
+        if (fxDyn != null) {
+            try {
+                fxDyn.release();
+            } catch (Throwable ignored) {
+            }
+            fxDyn = null;
+        }
+        if (fxLoud != null) {
+            try {
+                fxLoud.release();
+            } catch (Throwable ignored) {
+            }
+            fxLoud = null;
+        }
+    }
+
+    /** 把 Prefs 里的音效参数应用到 MediaPlayer 的音频会话：10 段均衡（映射到系统均衡器频段）+ 前置增益 + MAX + V3 混响 + 压限器。 */
+    private void applyFx(MediaPlayer mp) {
+        if (mp == null || prefs == null) return;
+        int sid;
+        try {
+            sid = mp.getAudioSessionId();
+        } catch (Throwable t) {
+            return;
+        }
+        if (sid <= 0) return;
+        if (sid != fxSessionId) {
+            releaseFx();
+            fxSessionId = sid;
+        }
+        boolean on = prefs.fxEnabled();
+        AudioFx.Preset preset = AudioFx.PRESETS[Math.max(0, Math.min(AudioFx.count() - 1, prefs.fxPreset()))];
+        float[] gains = AudioFx.gainsFor(prefs);
+        float preamp = on ? prefs.fxPreampTenths() / 10f : 0f;
+        boolean maxOn = on && prefs.fxMaxOn();
+        boolean revOn = on && prefs.fxReverbV3On();
+        boolean compOn = on && prefs.fxCompOn();
+        int maxLevel = Math.max(0, Math.min(100, prefs.fxMaxLevel()));
+        int revLevel = Math.max(0, Math.min(100, prefs.fxReverbV3Level()));
+        int compTh = prefs.fxCompThreshold();
+
+        // 1) 均衡器
+        try {
+            if (fxEq == null) fxEq = new Equalizer(0, sid);
+            if (fxEq != null) {
+                short bands = fxEq.getNumberOfBands();
+                if (bands > 0) {
+                    short[] range = fxEq.getBandLevelRange();
+                    short lo = range[0], hi = range[1];
+                    for (short b = 0; b < bands; b++) {
+                        float cf = fxEq.getCenterFreq(b) / 1000f;
+                        float g = on ? AudioFx.gainAt(gains, cf) + preamp : 0f;
+                        if (maxOn) {
+                            if (cf <= 125f) g += 3.4f;
+                            else if (cf <= 250f) g += 1.8f;
+                            else if (cf >= 8000f) g += 3.0f;
+                            else if (cf >= 4000f) g += 1.4f;
+                            else if (cf < 400f) g += 1.6f;
+                        } else if (revOn) {
+                            if (cf >= 6000f) g += 1.6f;
+                            else if (cf <= 150f) g -= 1.0f;
+                        }
+                        if (compOn && cf > 200f) g += (cf >= 8000f ? 0.8f : 1.2f);
+                        int lvl = Math.round(g * 100f);
+                        if (lvl < lo) lvl = lo;
+                        if (lvl > hi) lvl = hi;
+                        fxEq.setBandLevel(b, (short) lvl);
+                    }
+                }
+                fxEq.setEnabled(true);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 2) 低音增强
+        try {
+            int bass = on ? preset.bass : 0;
+            if (maxOn) bass = Math.max(bass, maxLevel * 4 + 180);
+            if (compOn) bass = Math.max(bass, 260);
+            if (bass > 0 && fxBass == null) fxBass = new BassBoost(0, sid);
+            if (fxBass != null) {
+                if (bass > 0) fxBass.setStrength((short) Math.max(0, Math.min(1000, bass)));
+                fxBass.setEnabled(bass > 0);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 3) 环绕
+        try {
+            int virt = on ? preset.virtualizer : 0;
+            if (revOn) virt = Math.max(virt, revLevel * 4 + 260);
+            if (maxOn) virt = Math.max(virt, maxLevel * 4 + 580);
+            if (virt > 0 && fxVirt == null) fxVirt = new Virtualizer(0, sid);
+            if (fxVirt != null) {
+                if (virt > 0) fxVirt.setStrength((short) Math.max(0, Math.min(1000, virt)));
+                fxVirt.setEnabled(virt > 0);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 4) 混响：MAX 优先用 EnvironmentalReverb，其次 V3 混响
+        boolean envOn = false;
+        try {
+            if (maxOn || revOn) {
+                if (fxReverbV3 == null) fxReverbV3 = new EnvironmentalReverb(0, sid);
+                if (fxReverbV3 != null) {
+                    if (maxOn) {
+                        fxReverbV3.setRoomLevel((short) (maxLevel * 18 - 2200));
+                        fxReverbV3.setRoomHFLevel((short) (maxLevel * 2 - 500));
+                        fxReverbV3.setDecayTime(maxLevel * 42 + 1500);
+                        fxReverbV3.setDecayHFRatio((short) (maxLevel * 4 + 480));
+                        fxReverbV3.setReflectionsLevel((short) (maxLevel * 15 - 1500));
+                        fxReverbV3.setReflectionsDelay(maxLevel / 5 + 14);
+                        fxReverbV3.setReverbLevel((short) (maxLevel * 13 + 700));
+                        fxReverbV3.setReverbDelay(maxLevel / 3 + 26);
+                        fxReverbV3.setDiffusion((short) (maxLevel * 2 + 760));
+                        fxReverbV3.setDensity((short) (maxLevel * 3 + 650));
+                    } else {
+                        fxReverbV3.setRoomLevel((short) (revLevel * 16 - 2000));
+                        fxReverbV3.setRoomHFLevel((short) (revLevel * 2 - 650));
+                        fxReverbV3.setDecayTime(revLevel * 22 + 420);
+                        fxReverbV3.setDecayHFRatio((short) (revLevel * 3 + 650));
+                        fxReverbV3.setReflectionsLevel((short) (revLevel * 13 - 1300));
+                        fxReverbV3.setReflectionsDelay(revLevel / 8 + 8);
+                        fxReverbV3.setReverbLevel((short) (revLevel * 11 + 380));
+                        fxReverbV3.setReverbDelay(revLevel / 4 + 14);
+                        fxReverbV3.setDiffusion((short) (revLevel *3 + 680));
+                        fxReverbV3.setDensity((short) (revLevel * 3 + 600));
+                    }
+                    fxReverbV3.setEnabled(true);
+                    envOn = true;
+                }
+            } else if (fxReverbV3 != null && fxReverbV3.getEnabled()) {
+                fxReverbV3.setEnabled(false);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 5) 预设混响（预设自带 reverb 且 EnvironmentalReverb 未启用时）
+        try {
+            int rv = on ? preset.reverb : 0;
+            if (!envOn && revOn) {
+                rv = revLevel <= 20 ? 1 : (revLevel <= 40 ? 2 : (revLevel <= 60 ? 3 : (revLevel <= 80 ? 4 : 6)));
+            }
+            if (!envOn && rv > 0 && fxReverb == null) fxReverb = new PresetReverb(0, sid);
+            if (fxReverb != null) {
+                if (!envOn && rv > 0) {
+                    fxReverb.setPreset((short) Math.max(1, Math.min(6, rv)));
+                    fxReverb.setEnabled(true);
+                } else if (fxReverb.getEnabled()) {
+                    fxReverb.setEnabled(false);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 6) 压限器：LoudnessEnhancer + DynamicsProcessing（Android 9+）
+        if (compOn) {
+            try {
+                int target = Math.max(300, Math.min(950, Math.max(0, -compTh) * 22 + 280));
+                if (fxLoud == null) fxLoud = new LoudnessEnhancer(sid);
+                if (fxLoud != null) {
+                    fxLoud.setTargetGain(target);
+                    fxLoud.setEnabled(true);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (Build.VERSION.SDK_INT >= 28) {
+                try {
+                    if (fxDyn == null) {
+                        float ratio = prefs.fxCompRatioTenths() <= 0 ? 4.0f
+                                : Math.max(2f, Math.min(10f, prefs.fxCompRatioTenths() / 10f));
+                        DynamicsProcessing.Config.Builder b = new DynamicsProcessing.Config.Builder(
+                                1, 2, false, 0, true, 1, false, 0, true);
+                        DynamicsProcessing.Config cfg = b.build();
+                        DynamicsProcessing.Channel ch = cfg.getChannelByChannelIndex(0);
+                        ch.setMbcBand(0, new DynamicsProcessing.MbcBand(true, 20000f, 0.012f, 0.08f,
+                                ratio, compTh, 6f, -70f, 1f, 6f, 0f));
+                        ch.setLimiter(new DynamicsProcessing.Limiter(true, true, 0, 0.003f, 0.04f,
+                                12f, Math.min(0f, compTh + 6f), 4f));
+                        b.setAllChannelsTo(ch);
+                        fxDyn = new DynamicsProcessing(0, sid, b.build());
+                    }
+                    if (fxDyn != null) fxDyn.setEnabled(true);
+                } catch (Throwable t) {
+                    fxDyn = null;
+                }
+            }
+        } else {
+            try {
+                if (fxLoud != null && fxLoud.getEnabled()) fxLoud.setEnabled(false);
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (fxDyn != null && fxDyn.getEnabled()) fxDyn.setEnabled(false);
+            } catch (Throwable ignored) {
+            }
         }
     }
 }

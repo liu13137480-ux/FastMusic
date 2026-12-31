@@ -144,6 +144,7 @@ final class PlaylistStore {
         o.put("durationMs", s.durationMs);
         o.put("size", s.size);
         o.put("bitrate", s.bitrate);
+        o.put("playCount", s.playCount);
         o.put("online", s.online);
         o.put("coverUrl", s.coverUrl == null ? "" : s.coverUrl);
         o.put("source", Wording.clean(s.source == null ? "" : s.source));
@@ -163,6 +164,7 @@ final class PlaylistStore {
             s.durationMs = o.optLong("durationMs", 0);
             s.size = o.optLong("size", 0);
             s.bitrate = o.optInt("bitrate", 0);
+            s.playCount = o.optLong("playCount", 0);
             s.online = o.optBoolean("online", false);
             String cover = o.optString("coverUrl", "");
             s.coverUrl = cover.isEmpty() ? null : cover;

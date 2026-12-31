@@ -226,7 +226,7 @@ final class LyricsView extends View {
         // 第三十五轮：行高 = 字体基础高度 + 用户设置的额外行高；总高度超过视图时自动压缩行高与字体
         int nLines = Math.max(1, Math.min(20, lineCount));
         float gapPx = U.dp(getContext(), Math.max(1f, Math.min(20f, lineHeightDp)));
-        float baseLineH = sizePx * (hasTr ? 2.55f : 1.25f) + gapPx;
+        float baseLineH = sizePx * (hasTr ? 2.95f : 1.25f) + gapPx;
         float maxLineH = Math.max(1f, h / nLines);
         float lineH = baseLineH;
         if (lineH > maxLineH) {
@@ -307,8 +307,8 @@ final class LyricsView extends View {
                     trCx = cx - (float) ((1.0 - Math.cos(ph * Math.PI * 2.0)) * 0.5) * over;
                     trMax = tw + U.dp(getContext(), 40f);
                     int cs = canvas.save();
-                    canvas.clipRect(cx - maxW / 2f - U.dp(getContext(), 2f), yy + sz * 0.72f,
-                            cx + maxW / 2f + U.dp(getContext(), 2f), yy + sz * 2.35f);
+                    canvas.clipRect(cx - maxW / 2f - U.dp(getContext(), 2f), yy + sz * 0.55f,
+                            cx + maxW / 2f + U.dp(getContext(), 2f), yy + sz * 2.00f);
                     trMax = tw + U.dp(getContext(), 40f);
                     drawTranslation(canvas, tr, trCx, yy, sz, a, current, trMax, activeColor, normalColor);
                     canvas.restoreToCount(cs);
@@ -328,6 +328,6 @@ final class LyricsView extends View {
         float tw = paint.measureText(tr);
         int tc = current ? U.mix(activeColor, normalColor, 0.40f) : normalColor;
         paint.setColor(U.alpha(tc, Math.round(a * (current ? 0.92f : 0.78f))));
-        canvas.drawText(tr, cx, yy + sz * 1.24f, paint);
+        canvas.drawText(tr, cx, yy + sz * 1.58f, paint);
     }
 }

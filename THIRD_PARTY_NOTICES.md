@@ -41,7 +41,28 @@ Apache License 2.0 全文：https://www.apache.org/licenses/LICENSE-2.0
 - **用途**：仅用于 `build.ps1` 中合并 APK 内 dex 的打包脚本，不随本仓库分发
 - **许可**：PSF License
 
-## 5. GNU General Public License v3.0
+## 5. MusicFree 运行时 JS 库（`assets/mf/`）
+
+以下文件用于在 WebView 中运行用户自行导入的 MusicFree 插件，均按各自原许可使用：
+
+| 文件 | 组件 | 许可证 | 版权/项目 |
+|---|---|---|---|
+| `axios.min.js` | axios | MIT | Copyright © Axios Contributors，https://github.com/axios/axios |
+| `big-integer.min.js` | big-integer | MIT | Copyright © Peter Olson，https://github.com/peterolson/BigInteger.js |
+| `crypto-js.min.js` | crypto-js | MIT | Copyright © Evan Vosberg，https://github.com/brix/crypto-js |
+| `dayjs.min.js` | Day.js | MIT | Copyright © iamkun，https://github.com/iamkun/dayjs |
+| `he.min.js` | he | MIT | Copyright © Mathias Bynens，https://github.com/mathiasbynens/he |
+| `qs.min.js` | qs | BSD-3-Clause | Copyright © Nathan LaFreniere / ljharb，https://github.com/ljharb/qs |
+
+以上许可证全文可通过各项目仓库或许可文件获取；本列表不改变各组件原有许可条款。
+
+## 6. 本地加密音频兼容密钥表（`assets/kugou_key.lzma`）
+
+- **文件**：`assets/kugou_key.lzma`
+- **用途**：仅用于对用户设备本地已下载的酷狗 KGM/VPR 等加密格式音频做本地格式兼容解密，运行时解压到内存（约 70MB），不联网上传，不提供内容下载或绕过付费/DRM 的服务。
+- **说明**：该数据用于文件格式互操作研究；如相关权利人认为不适合随开源仓库分发，可通过仓库 Issues 联系维护者移除或替换为不包含该数据的构建选项。使用者应自行评估所在地法律与平台条款风险。
+
+## 7. GNU General Public License v3.0
 
 - **适用对象**：本项目自身源代码与文档（除非另有说明）
 - **文件**：`LICENSE`

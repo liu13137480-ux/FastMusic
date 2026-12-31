@@ -36,7 +36,19 @@ final class LxApi {
 
     static final class Ref {
         String platform, id;
+        boolean kgCode;
     }
+
+    /** 第六十三轮：酷狗码解析结果（type=2 普通歌单 → specialid；type=4 用户歌单/收藏夹 → global_collection_id）。 */
+    static final class KgCodeInfo {
+        String collectionId, specialId, name, author, cover;
+        int type, count;
+    }
+
+    private static final String KG_MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1";
+    private static final String KG_SIGN_KEY = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt";
+    private static final java.util.Map<String, KgCodeInfo> KG_CODE_CACHE = new java.util.HashMap<>();
+    private static final java.util.Random KG_RND = new java.util.Random();
 
     static final class Plat {
         final String key, shortName, label, sourcePrefix;
@@ -154,6 +166,8 @@ final class LxApi {
         s.durationMs = Math.max(0, durMs);
         s.coverUrl = cover == null || cover.trim().isEmpty() ? null : https(cover.trim());
         s.source = Wording.clean(platform);
+        s.onlinePlatform = platform;
+        s.onlineKeyId = keyId;
         s.id = Song.onlineId(Math.abs((platform + ":" + keyId).hashCode()) * 1000003L + 17);
         s.uri = "";
         return s;
@@ -201,13 +215,23 @@ final class LxApi {
         if (p == null) return new ArrayList<>();
         int lim = Math.max(1, Math.min(500, limit));
         String source = p.sourcePrefix + " · " + b.name;
-        if ("tx".equals(b.platform)) return OnlineApi.chartQQ(b.id, source, lim);
-        if ("wy".equals(b.platform)) return OnlineApi.chartNetease(b.id, source, lim);
-        if ("kg".equals(b.platform)) return OnlineApi.chartKugou(b.id, source);
+        // 第六十五轮：封面预览（limit<=5）只取少量歌曲，不触发「不足 200 首补热歌/新歌」或整榜分页拉取
+        boolean brief = lim <= 5;
+        // 第一轮：MusicFree 协议优先用同平台插件取榜单歌曲，榜单名对应不上时再走原接口
+        if (!brief && MusicFreeManager.isMode()) {
+            try {
+                List<Song> mf = MusicFreeManager.boardSongs(b.platform, b.name, lim);
+                if (mf != null && !mf.isEmpty()) return mf;
+            } catch (Throwable ignored) {
+            }
+        }
+        if ("tx".equals(b.platform)) return brief ? OnlineApi.chartQQBrief(b.id, source, lim) : OnlineApi.chartQQ(b.id, source, lim);
+        if ("wy".equals(b.platform)) return brief ? OnlineApi.chartNeteaseBrief(b.id, source, lim) : OnlineApi.chartNetease(b.id, source, lim);
+        if ("kg".equals(b.platform)) return OnlineApi.chartKugou(b.id, source, lim);
         if ("kw".equals(b.platform)) return kwBoard(b.id, source, lim);
         if ("mg".equals(b.platform)) return mgBoard(b.id, source, lim);
         if ("soda".equals(b.platform) || "fanqie".equals(b.platform)) return sodaBoard(b.id, source, lim);
-        if ("mi".equals(b.platform)) return OnlineApi.chartQQ(b.id, source, lim);
+        if ("mi".equals(b.platform)) return brief ? OnlineApi.chartQQBrief(b.id, source, lim) : OnlineApi.chartQQ(b.id, source, lim);
         return new ArrayList<>();
     }
 
@@ -219,10 +243,7 @@ final class LxApi {
             if ("kg".equals(b.platform)) return OnlineApi.chartKugouCount(b.id);
             if ("kw".equals(b.platform)) return kwBoardCount(b.id);
             if ("mg".equals(b.platform)) return mgBoardCount(b.id);
-            if ("soda".equals(b.platform) || "fanqie".equals(b.platform)) {
-                List<Song> l = sodaBoard(b.id, "", 500);
-                return l == null ? 0 : l.size();
-            }
+            // 汽水/番茄没有轻量计数接口：不再为了显示数量整榜拉 500 首，直接不显示数量
         } catch (Throwable ignored) {
         }
         return 0;
@@ -261,6 +282,7 @@ final class LxApi {
                 if (dur > 0 && dur < 10000) dur *= 1000L;
                 Song s = makeSong("kw", "chart:" + id + ":" + o.optString("id", String.valueOf(i)), o.optString("name", ""),
                         o.optString("artist", ""), o.optString("album", ""), dur, o.optString("pic", ""));
+                s.playCount = Math.max(0, o.optLong("score100", 0));
                 if (!s.title.isEmpty()) out.add(s);
             }
         } catch (Throwable e) {
@@ -273,7 +295,7 @@ final class LxApi {
         try {
             String url = "https://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&pn=0&rn=1&type=bang&data=content&id=" + enc(id)
                     + "&show_copyright_off=0&pcmp4=1&isbang=1";
-            String body = OnlineApi.get(url, 8000, 12000, UA_PC, "http://www.kuwo.cn/");
+            String body = OnlineApi.get(url, 8000, 18000, UA_PC, "http://www.kuwo.cn/");
             JSONObject j = new JSONObject(extractJson(body));
             int n = 0;
             try { n = Integer.parseInt(j.optString("num", "0").trim()); } catch (Throwable ignored) {}
@@ -311,6 +333,26 @@ final class LxApi {
         return 0;
     }
 
+    /** 解析平台播放量文本（如 "1234" / "1.2万" / "3.4亿"）；无法解析返回 0。 */
+    private static long parseCountText(String s) {
+        if (s == null) return 0;
+        String t = s.trim().replace(",", "").replace(" ", "");
+        if (t.isEmpty()) return 0;
+        double mul = 1D;
+        if (t.endsWith("亿")) {
+            mul = 100000000D;
+            t = t.substring(0, t.length() - 1);
+        } else if (t.endsWith("万") || t.endsWith("w") || t.endsWith("W")) {
+            mul = 10000D;
+            t = t.substring(0, t.length() - 1);
+        }
+        try {
+            return (long) (Double.parseDouble(t) * mul);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     private static List<Song> mgBoard(String id, String source, int limit) {
         List<Song> out = new ArrayList<>();
         try {
@@ -333,6 +375,7 @@ final class LxApi {
                 String cid = o.optString("copyrightId", "");
                 if (cid.isEmpty()) cid = o.optString("contentId", String.valueOf(i));
                 Song s = makeSong("mg", "chart:" + id + ":" + cid + ":" + i, title, artist, o.optString("album", ""), dur, "");
+                s.playCount = parseCountText(o.optString("playNumDesc", o.optString("playNum", "")));
                 if (!s.title.isEmpty()) out.add(s);
             }
         } catch (Throwable e) {
@@ -350,6 +393,13 @@ final class LxApi {
     /** 分页获取平台推荐歌单：page 从 1 开始，最多支持 100 页。 */
     static List<Pl> playlists(String platform, int page) {
         int pg = Math.max(1, Math.min(100, page));
+        if (MusicFreeManager.isMode()) {
+            try {
+                List<Pl> mf = MusicFreeManager.playlists(platform, pg);
+                if (mf != null) return mf;
+            } catch (Throwable ignored) {
+            }
+        }
         if ("tx".equals(platform)) return txPlaylists(pg);
         if ("wy".equals(platform)) return wyPlaylists(pg);
         if ("kg".equals(platform)) return kgPlaylists(pg);
@@ -365,13 +415,106 @@ final class LxApi {
         return new ArrayList<>();
     }
 
+    // ==================== 每日推荐 ====================
+    private static final java.util.HashMap<String, List<Song>> DAILY_CACHE = new java.util.HashMap<>();
+
+    private static String dailyBoardId(String platform) {
+        if ("tx".equals(platform) || "mi".equals(platform)) return "26";      // 热歌榜
+        if ("wy".equals(platform)) return "3778678";                        // 热歌榜
+        if ("kg".equals(platform)) return "8888";                           // TOP500
+        if ("kw".equals(platform)) return "16";                             // 热歌榜
+        if ("mg".equals(platform)) return "27186466";                       // 热歌榜
+        if ("soda".equals(platform) || "fanqie".equals(platform)) return "7036274230471712007";
+        return null;
+    }
+
+    /** 第八十三轮：每个平台歌单广场第一格的「每日推荐」歌曲（每天按日期轮换 30 首，进程内按天缓存）。 */
+    static List<Song> dailySongs(String platform) {
+        String id = dailyBoardId(platform);
+        if (id == null) return new ArrayList<>();
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        String dayKey = platform + "@" + cal.get(java.util.Calendar.YEAR) + "-" + (cal.get(java.util.Calendar.MONTH) + 1)
+                + "-" + cal.get(java.util.Calendar.DAY_OF_MONTH);
+        synchronized (DAILY_CACHE) {
+            List<Song> cached = DAILY_CACHE.get(dayKey);
+            if (cached != null && !cached.isEmpty()) return new ArrayList<>(cached);
+            if (DAILY_CACHE.size() > 40) DAILY_CACHE.clear();
+        }
+        List<Song> base = boardLimit(new Board(platform, id, "热歌榜"), 60);
+        if (base == null || base.isEmpty()) return new ArrayList<>();
+        int n = Math.min(30, base.size());
+        int shift = cal.get(java.util.Calendar.DAY_OF_YEAR) % base.size();
+        List<Song> out = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            Song s = base.get((shift + i) % base.size());
+            if (s == null) continue;
+            out.add(s);
+        }
+        synchronized (DAILY_CACHE) {
+            if (!out.isEmpty()) DAILY_CACHE.put(dayKey, new ArrayList<>(out));
+        }
+        return out;
+    }
+
+    /** 第七十七轮：按关键词搜索公开歌单/专辑（QQ/酷狗/酷我/咪咕走已启用 MusicFree 插件，网易云原生接口兜底）。 */
+    static List<Pl> searchPlaylists(String keyword) {
+        List<Pl> out = new ArrayList<>();
+        String kw = keyword == null ? "" : keyword.trim();
+        if (kw.isEmpty()) return out;
+        if (MusicFreeManager.isMode()) {
+            try {
+                List<Pl> mf = MusicFreeManager.searchSheets(kw, 24);
+                if (mf != null) out.addAll(mf);
+            } catch (Throwable ignored) {
+            }
+        }
+        // 网易云公开歌单搜索接口（实测「经典歌曲500首」可返回多个歌单）
+        try {
+            String body = OnlineApi.get("https://music.163.com/api/search/get?s=" + enc(kw) + "&type=1000&limit=12&offset=0",
+                    4500, 7000, UA_PC, "https://music.163.com/");
+            if (body != null && body.trim().startsWith("{")) {
+                JSONObject j = new JSONObject(body);
+                JSONObject r = j.optJSONObject("result");
+                JSONArray arr = r == null ? null : r.optJSONArray("playlists");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.optJSONObject(i);
+                        if (o == null) continue;
+                        Pl pl = new Pl();
+                        pl.platform = "wy";
+                        pl.id = o.optString("id", "");
+                        pl.name = o.optString("name", "");
+                        if (pl.id.isEmpty() || pl.name.isEmpty()) continue;
+                        pl.cover = o.optString("coverImgUrl", "");
+                        pl.count = o.optInt("trackCount", 0);
+                        pl.playCount = playCountText(o.optLong("playCount", 0));
+                        JSONObject cr = o.optJSONObject("creator");
+                        pl.author = cr == null ? "" : cr.optString("nickname", "");
+                        boolean dup = false;
+                        for (Pl e : out) if ("wy".equals(e.platform) && e.id.equals(pl.id)) { dup = true; break; }
+                        if (!dup) out.add(pl);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static String playCountText(long n) {
+        if (n <= 0) return "";
+        if (n >= 100000000L) return String.format(java.util.Locale.ROOT, "%.1f亿", n / 100000000.0);
+        if (n >= 10000L) return String.format(java.util.Locale.ROOT, "%.1f万", n / 10000.0);
+        return String.valueOf(n);
+    }
+
     private static List<Pl> txPlaylists(int page) {
         List<Pl> out = new ArrayList<>();
         try {
             int from = (Math.max(1, page) - 1) * 30;
             String data = "{\"comm\":{\"cv\":1602,\"ct\":20},\"playlist\":{\"module\":\"music.playlist.PlaylistSquare\",\"method\":\"GetRecommendWhole\",\"param\":{\"IsReqFeed\":true,\"FeedReq\":{\"From\":" + from + ",\"Size\":30}}}}";
             String url = "https://u.y.qq.com/cgi-bin/musicu.fcg?loginUin=0&hostUin=0&format=json&inCharset=utf-8&outCharset=utf-8&notice=0&platform=wk_v15.json&needNewCode=0&data=" + enc(data);
-            String body = OnlineApi.get(url, 8000, 12000, UA_PC, "https://y.qq.com/");
+            String body = OnlineApi.get(url, 8000, 18000, UA_PC, "https://y.qq.com/");
             JSONObject j = new JSONObject(extractJson(body));
             JSONObject pl = j.optJSONObject("playlist");
             JSONObject d = pl == null ? null : pl.optJSONObject("data");
@@ -406,7 +549,7 @@ final class LxApi {
         List<Pl> out = new ArrayList<>();
         try {
             int offset = (Math.max(1, page) - 1) * 30;
-            String body = OnlineApi.get("https://music.163.com/api/personalized/playlist?limit=30&offset=" + offset, 8000, 12000, UA_PC, "https://music.163.com/");
+            String body = OnlineApi.get("https://music.163.com/api/personalized/playlist?limit=30&offset=" + offset, 8000, 18000, UA_PC, "https://music.163.com/");
             JSONObject j = new JSONObject(extractJson(body));
             JSONArray arr = j.optJSONArray("result");
             if (arr == null) return out;
@@ -434,7 +577,7 @@ final class LxApi {
     private static List<Pl> kgPlaylists(int page) {
         List<Pl> out = new ArrayList<>();
         try {
-            String body = OnlineApi.get("https://m.kugou.com/plist/index/get_data?page=" + Math.max(1, page) + "&pagesize=30&json=true", 8000, 12000, UA_MOBILE, "https://m.kugou.com/");
+            String body = OnlineApi.get("https://m.kugou.com/plist/index/get_data?page=" + Math.max(1, page) + "&pagesize=30&json=true", 8000, 18000, UA_MOBILE, "https://m.kugou.com/");
             JSONObject j = new JSONObject(extractJson(body));
             JSONObject pl = j.optJSONObject("plist");
             JSONObject list = pl == null ? null : pl.optJSONObject("list");
@@ -463,7 +606,7 @@ final class LxApi {
     private static List<Pl> kwPlaylists(int page) {
         List<Pl> out = new ArrayList<>();
         try {
-            String body = OnlineApi.get("https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn=" + Math.max(1, page) + "&rn=30&order=hot", 8000, 12000, UA_PC, "http://www.kuwo.cn/");
+            String body = OnlineApi.get("https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn=" + Math.max(1, page) + "&rn=30&order=hot", 8000, 18000, UA_PC, "http://www.kuwo.cn/");
             JSONObject j = new JSONObject(extractJson(body));
             JSONObject d = j.optJSONObject("data");
             JSONArray arr = d == null ? null : d.optJSONArray("data");
@@ -492,7 +635,7 @@ final class LxApi {
         List<Pl> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         try {
-            String body = OnlineApi.get("https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0?templateVersion=2&pageNo=" + Math.max(1, page), 8000, 12000, UA_MIGU, "https://m.music.migu.cn/");
+            String body = OnlineApi.get("https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0?templateVersion=2&pageNo=" + Math.max(1, page), 8000, 18000, UA_MIGU, "https://m.music.migu.cn/");
             JSONObject j = new JSONObject(extractJson(body));
             collectMgPlaylists(j.optJSONObject("data"), seen, out);
         } catch (Throwable e) {
@@ -553,10 +696,23 @@ final class LxApi {
     }
 
     static List<Song> playlistSongs(String platform, String id, String sourceName, ImportProgress progress) {
+        if (MusicFreeManager.isMode()) {
+            try {
+                List<Song> mf = MusicFreeManager.playlistSongs(platform, id, sourceName);
+                if (mf != null && !mf.isEmpty()) {
+                    if (progress != null) {
+                        progress.onProgress(0, mf.size());
+                        progress.onProgress(mf.size(), mf.size());
+                    }
+                    return mf;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         if ("wy".equals(platform)) return wyPlaylistSongs(id, sourceName, progress);
         List<Song> out;
         if ("tx".equals(platform)) out = txPlaylistSongs(id, sourceName);
-        else if ("kg".equals(platform)) out = kgPlaylistSongs(id, sourceName);
+        else if ("kg".equals(platform)) out = kgPlaylistSongs(id, sourceName, progress);
         else if ("kw".equals(platform)) out = kwPlaylistSongs(id, sourceName);
         else if ("mg".equals(platform)) out = mgPlaylistSongs(id, sourceName);
         else if ("soda".equals(platform) || "fanqie".equals(platform)) out = sodaPlaylistSongs(id, sourceName);
@@ -579,6 +735,13 @@ final class LxApi {
         p.cover = "";
         p.count = 0;
         p.playCount = "";
+        if (MusicFreeManager.isMode()) {
+            try {
+                Pl mf = MusicFreeManager.playlistInfo(platform, id);
+                if (mf != null) return mf;
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             if ("wy".equals(platform)) {
                 String body = OnlineApi.get("https://music.163.com/api/v6/playlist/detail?id=" + enc(id) + "&n=0&s=0",
@@ -624,15 +787,26 @@ final class LxApi {
                     }
                 }
             } else if ("kg".equals(platform)) {
-                String body = OnlineApi.get("https://mobiles.kugou.com/api/v5/special/info?specialid=" + enc(id),
-                        8000, 15000, UA_MOBILE, "https://m.kugou.com/");
-                JSONObject j = new JSONObject(extractJson(body));
-                JSONObject d = j.optJSONObject("data");
-                if (d != null) {
-                    p.name = d.optString("specialname", "");
-                    p.author = d.optString("nickname", "");
-                    p.cover = https(d.optString("imgurl", "").replace("{size}", "400"));
-                    p.count = d.optInt("songcount", 0);
+                if (id != null && id.startsWith("kgcode:")) {
+                    // 第六十三轮：纯数字酷狗码，元信息直接来自酷狗码解析结果
+                    KgCodeInfo kc = resolveKugouCode(id.substring("kgcode:".length()));
+                    if (kc != null) {
+                        p.name = kc.name == null ? "" : kc.name;
+                        p.author = kc.author == null ? "" : kc.author;
+                        p.cover = kc.cover == null ? "" : kc.cover;
+                        p.count = Math.max(0, kc.count);
+                    }
+                } else {
+                    String body = OnlineApi.get("https://mobiles.kugou.com/api/v5/special/info?specialid=" + enc(id),
+                            8000, 15000, UA_MOBILE, "https://m.kugou.com/");
+                    JSONObject j = new JSONObject(extractJson(body));
+                    JSONObject d = j.optJSONObject("data");
+                    if (d != null) {
+                        p.name = d.optString("specialname", "");
+                        p.author = d.optString("nickname", "");
+                        p.cover = https(d.optString("imgurl", "").replace("{size}", "400"));
+                        p.count = d.optInt("songcount", 0);
+                    }
                 }
             } else if ("kw".equals(platform)) {
                 String url = "https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=" + enc(id) + "&pn=0&rn=1&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1";
@@ -716,6 +890,7 @@ final class LxApi {
                         long dur = o.optLong("duration", o.optLong("dt", 0));
                         String sid = o.optString("id", String.valueOf(out.size()));
                         Song s = makeSong("wy", "pl:" + id + ":" + sid + ":" + out.size(), title, artist, album, dur, pic);
+                        s.playCount = Math.max(0, o.optLong("popularity", o.optLong("pop", o.optLong("score", 0))));
                         if (sourceName != null && !sourceName.isEmpty()) s.source = Wording.clean(sourceName);
                         if (!s.title.isEmpty()) out.add(s);
                     }
@@ -807,38 +982,227 @@ final class LxApi {
         return out;
     }
 
-    private static List<Song> kgPlaylistSongs(String id, String sourceName) {
-        List<Song> out = new ArrayList<>();
-        try {
-            String url = "https://mobiles.kugou.com/api/v3/special/song?specialid=" + enc(id) + "&page=1&pagesize=100&plat=0&version=8000";
-            String body = OnlineApi.get(url, 8000, 15000, UA_MOBILE, "https://m.kugou.com/");
-            JSONObject j = new JSONObject(extractJson(body));
-            JSONObject d = j.optJSONObject("data");
-            JSONArray arr = d == null ? null : d.optJSONArray("info");
-            if (arr == null) return out;
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.optJSONObject(i);
-                if (o == null) continue;
-                String fn = o.optString("filename", "");
-                String title = o.optString("songname", "");
-                String artist = o.optString("singername", "");
-                if (fn.contains(" - ")) {
-                    String[] parts = fn.split(" - ", 2);
-                    if (artist.trim().isEmpty()) artist = parts[0].trim();
-                    if (title.trim().isEmpty()) title = parts[1].trim();
-                }
-                if (title.trim().isEmpty()) title = fn;
-                String album = o.optString("album_name", "");
-                String hash = o.optString("hash", String.valueOf(i));
-                long dur = o.optLong("duration", 0);
-                if (dur > 0 && dur < 10000) dur *= 1000L;
-                Song s = makeSong("kg", "pl:" + id + ":" + hash + ":" + i, title, artist, album, dur, "");
-                if (sourceName != null && !sourceName.isEmpty()) s.source = Wording.clean(sourceName);
-                if (!s.title.isEmpty()) out.add(s);
-            }
-        } catch (Throwable e) {
-            Log.w("FastMusic", "kg playlist songs fail", e);
+    // ==================== 小钩（酷狗）歌单 / 酷狗码 ====================
+
+    private static String kgRandomHex(int bytes) {
+        byte[] b = new byte[bytes];
+        synchronized (KG_RND) {
+            KG_RND.nextBytes(b);
         }
+        StringBuilder sb = new StringBuilder(bytes * 2);
+        for (byte x : b) sb.append(String.format(java.util.Locale.ROOT, "%02x", x & 0xff));
+        return sb.toString();
+    }
+
+    /**
+     * 第六十三轮：解析纯数字酷狗码（酷狗音乐分享码，如 18239806）。
+     * POST https://t.kugou.com/command/ 返回歌单类型、名称、作者、封面、歌曲数与 collection / specialid。
+     */
+    static KgCodeInfo resolveKugouCode(String code) {
+        if (code == null) return null;
+        code = code.trim();
+        if (!code.matches("\\d{4,12}")) return null;
+        synchronized (KG_CODE_CACHE) {
+            KgCodeInfo hit = KG_CODE_CACHE.get(code);
+            if (hit != null) return hit;
+        }
+        try {
+            String body = "{\"appid\":1001,\"clientver\":9020,\"mid\":\"21511157a05844bd085308bc76ef3343\","
+                    + "\"clienttime\":640612895,\"key\":\"36164c4015e704673c588ee202b9ecb8\",\"data\":\"" + code + "\"}";
+            String resp = OnlineApi.postJsonWithHeaders("https://t.kugou.com/command/", body, 8000, 18000,
+                    KG_MOBILE_UA, "https://m.kugou.com/",
+                    "KG-RC", "1", "KG-THash", "network_super_call.cpp:3676261689:379");
+            JSONObject j = new JSONObject(extractJson(resp));
+            if (j.optInt("status", 0) != 1) return null;
+            JSONObject d = j.optJSONObject("data");
+            JSONObject info = d == null ? null : d.optJSONObject("info");
+            if (info == null) return null;
+            KgCodeInfo k = new KgCodeInfo();
+            k.type = info.optInt("type", 0);
+            k.name = info.optString("name", "");
+            k.author = info.optString("username", "");
+            k.cover = https(info.optString("img", "").replace("{size}", "400"));
+            k.count = info.optInt("count", 0);
+            k.collectionId = info.optString("global_collection_id", "");
+            k.specialId = info.optString("specialid", info.optString("id", ""));
+            if (k.type != 2 && k.type != 4) return null;
+            if (k.type == 4 && (k.collectionId == null || k.collectionId.isEmpty())) return null;
+            if (k.type == 2 && (k.specialId == null || k.specialId.isEmpty() || "0".equals(k.specialId))) return null;
+            synchronized (KG_CODE_CACHE) {
+                KG_CODE_CACHE.put(code, k);
+            }
+            return k;
+        } catch (Throwable e) {
+            Log.w("FastMusic", "kugou code resolve fail " + code, e);
+            return null;
+        }
+    }
+
+    /** 酷狗 collection 分页请求：参数按 key 字典序拼 KEY+k=v+KEY 取 MD5 作为 signature。 */
+    private static String kgCollectionPage(String collectionId, int page, int pageSize) throws Exception {
+        String now = String.valueOf(System.currentTimeMillis());
+        String hex = kgRandomHex(16);
+        java.util.TreeMap<String, String> params = new java.util.TreeMap<>();
+        params.put("appid", "1058");
+        params.put("clienttime", now);
+        params.put("clientver", "20000");
+        params.put("dfid", "-");
+        params.put("global_collection_id", collectionId);
+        params.put("mid", hex);
+        params.put("module", "playlist");
+        params.put("page", String.valueOf(page));
+        params.put("pagesize", String.valueOf(pageSize));
+        params.put("srcappid", "2919");
+        params.put("token", "");
+        params.put("type", "0");
+        params.put("uid", "0");
+        params.put("uuid", hex);
+        StringBuilder raw = new StringBuilder(KG_SIGN_KEY);
+        for (java.util.Map.Entry<String, String> e : params.entrySet()) {
+            raw.append(e.getKey()).append('=').append(e.getValue());
+        }
+        raw.append(KG_SIGN_KEY);
+        String sign = OnlineCache.md5(raw.toString());
+        StringBuilder url = new StringBuilder("https://pubsongscdn.kugou.com/v2/get_other_list_file?");
+        boolean first = true;
+        for (java.util.Map.Entry<String, String> e : params.entrySet()) {
+            if (!first) url.append('&');
+            first = false;
+            url.append(enc(e.getKey())).append('=').append(enc(e.getValue()));
+        }
+        url.append("&signature=").append(sign);
+        return OnlineApi.getWithHeaders(url.toString(), 8000, 15000, KG_MOBILE_UA, "https://activity.kugou.com/");
+    }
+
+    /** 兼容旧版 special/song 与新版 collection 的歌曲字段（songname/name、singername/singerinfo、duration/timelen 等）。 */
+    private static Song kgSongFromJson(String keyId, String sourceName, JSONObject o, int idx) {
+        if (o == null) return null;
+        String fn = o.optString("filename", "");
+        String title = o.optString("songname", "");
+        if (title.trim().isEmpty()) title = o.optString("name", "");
+        String artist = o.optString("singername", "");
+        JSONObject si = o.optJSONObject("singerinfo");
+        if (si != null) {
+            String n = si.optString("name", "").trim();
+            if (!n.isEmpty()) artist = n;
+        } else {
+            JSONArray sia = o.optJSONArray("singerinfo");
+            if (sia != null && sia.length() > 0) {
+                String jn = joinSingers(sia, "name");
+                if (!jn.trim().isEmpty()) artist = jn;
+            }
+        }
+        if (title.contains(" - ")) {
+            String[] parts = title.split(" - ", 2);
+            if (artist.trim().isEmpty()) artist = parts[0].trim();
+        }
+        if (!artist.trim().isEmpty() && title.startsWith(artist.trim() + " - ")) {
+            title = title.substring(artist.trim().length() + 3).trim();
+        }
+        if (title.trim().isEmpty() && fn.contains(" - ")) {
+            String[] parts = fn.split(" - ", 2);
+            title = parts[1].trim();
+            if (artist.trim().isEmpty()) artist = parts[0].trim();
+        }
+        if (title.trim().isEmpty()) title = fn;
+        if (title.trim().isEmpty()) return null;
+        String album = o.optString("album_name", "");
+        JSONObject al = o.optJSONObject("albuminfo");
+        if (al != null && !al.optString("name", "").trim().isEmpty()) album = al.optString("name", "");
+        String hash = o.optString("hash", String.valueOf(idx));
+        long dur = o.optLong("timelen", 0);
+        if (dur <= 0) dur = o.optLong("duration", 0);
+        if (dur > 0 && dur < 10000) dur *= 1000L;
+        String cover = o.optString("cover", "");
+        if (cover.trim().isEmpty()) cover = o.optString("imgurl", "");
+        cover = cover.replace("{size}", "400");
+        Song s = makeSong("kg", keyId + ":" + hash + ":" + idx, title, artist, album, dur, cover);
+        if (sourceName != null && !sourceName.isEmpty()) s.source = Wording.clean(sourceName);
+        return s;
+    }
+
+    private static List<Song> kgPlaylistSongs(String id, String sourceName) {
+        return kgPlaylistSongs(id, sourceName, null);
+    }
+
+    private static List<Song> kgPlaylistSongs(String id, String sourceName, ImportProgress progress) {
+        if (id != null && id.startsWith("kgcode:")) {
+            KgCodeInfo k = resolveKugouCode(id.substring("kgcode:".length()));
+            if (k == null) return new ArrayList<>();
+            if (k.type == 4) return kgCollectionSongs(id, k.collectionId, k.count, sourceName, progress);
+            return kgSpecialSongs(id, k.specialId, sourceName, progress);
+        }
+        return kgSpecialSongs(id, id, sourceName, progress);
+    }
+
+    /** 普通歌单（specialid）分页拉取（每页 100 首）。 */
+    private static List<Song> kgSpecialSongs(String keyId, String specialId, String sourceName, ImportProgress progress) {
+        List<Song> out = new ArrayList<>();
+        if (specialId == null || specialId.isEmpty()) return out;
+        int total = 0;
+        for (int page = 1; page <= 30; page++) {
+            try {
+                String url = "https://mobiles.kugou.com/api/v3/special/song?specialid=" + enc(specialId)
+                        + "&page=" + page + "&pagesize=100&plat=0&version=8000";
+                String body = OnlineApi.get(url, 8000, 15000, UA_MOBILE, "https://m.kugou.com/");
+                JSONObject j = new JSONObject(extractJson(body));
+                JSONObject d = j.optJSONObject("data");
+                if (d != null) {
+                    int c = d.optInt("total", d.optInt("count", 0));
+                    if (c > total) total = c;
+                }
+                JSONArray arr = d == null ? null : d.optJSONArray("info");
+                if (arr == null || arr.length() == 0) break;
+                for (int i = 0; i < arr.length(); i++) {
+                    Song s = kgSongFromJson(keyId, sourceName, arr.optJSONObject(i), (page - 1) * 100 + i);
+                    if (s != null && !s.title.isEmpty()) out.add(s);
+                }
+                if (progress != null) progress.onProgress(out.size(), Math.max(total, out.size()));
+                if (arr.length() < 100) break;
+            } catch (Throwable e) {
+                Log.w("FastMusic", "kg special page fail p=" + page, e);
+                break;
+            }
+        }
+        if (progress != null) progress.onProgress(out.size(), Math.max(total, out.size()));
+        return out;
+    }
+
+    /** 用户歌单 / 收藏夹（global_collection_id）分页拉取（每页 100 首，最多 50 页）。 */
+    private static List<Song> kgCollectionSongs(String keyId, String collectionId, int knownTotal, String sourceName, ImportProgress progress) {
+        List<Song> out = new ArrayList<>();
+        if (collectionId == null || collectionId.isEmpty()) return out;
+        int total = Math.max(0, knownTotal);
+        if (progress != null) progress.onProgress(0, total);
+        String lastFp = "";
+        for (int page = 1; page <= 50 && out.size() < 5000; page++) {
+            try {
+                String body = kgCollectionPage(collectionId, page, 100);
+                JSONObject j = new JSONObject(extractJson(body));
+                JSONObject d = j.optJSONObject("data");
+                if (d != null && d.optInt("count", 0) > total) total = d.optInt("count", 0);
+                JSONArray arr = d == null ? null : d.optJSONArray("info");
+                if (arr == null || arr.length() == 0) break;
+                String fp = arr.toString();
+                if (fp.equals(lastFp)) break;
+                lastFp = fp;
+                for (int i = 0; i < arr.length(); i++) {
+                    Song s = kgSongFromJson(keyId, sourceName, arr.optJSONObject(i), (page - 1) * 100 + i);
+                    if (s != null && !s.title.isEmpty()) out.add(s);
+                }
+                if (progress != null) progress.onProgress(out.size(), Math.max(total, out.size()));
+                if (arr.length() < 100) break;
+                if (total > 0 && out.size() >= total) break;
+                try {
+                    Thread.sleep(120);
+                } catch (Throwable ignored) {
+                }
+            } catch (Throwable e) {
+                Log.w("FastMusic", "kg collection page fail p=" + page, e);
+                break;
+            }
+        }
+        if (progress != null) progress.onProgress(out.size(), Math.max(total, out.size()));
         return out;
     }
 
@@ -858,6 +1222,7 @@ final class LxApi {
                 String cover = o.optString("albumpic", o.optString("musicPic", ""));
                 Song s = makeSong("kw", "pl:" + id + ":" + o.optString("id", String.valueOf(i)) + ":" + i, o.optString("name", ""),
                         o.optString("artist", ""), o.optString("album", ""), dur, cover);
+                s.playCount = Math.max(0, o.optLong("score100", 0));
                 if (sourceName != null && !sourceName.isEmpty()) s.source = Wording.clean(sourceName);
                 if (!s.title.isEmpty()) out.add(s);
             }
@@ -888,6 +1253,7 @@ final class LxApi {
                 String cover = o.optString("img1", o.optString("img2", ""));
                 String cid = o.optString("copyrightId", String.valueOf(i));
                 Song s = makeSong("mg", "pl:" + id + ":" + cid + ":" + i, title, artist, album, dur, cover);
+                s.playCount = parseCountText(o.optString("playNumDesc", o.optString("playNum", "")));
                 if (sourceName != null && !sourceName.isEmpty()) s.source = Wording.clean(sourceName);
                 if (!s.title.isEmpty()) out.add(s);
             }
@@ -903,16 +1269,32 @@ final class LxApi {
 
     static Ref parseLink(String text) {
         if (text == null) return null;
-        Matcher m = URL_PATTERN.matcher(text.trim());
-        if (!m.find()) return null;
-        String url = m.group();
-        Ref r = parseUrl(url);
-        if (r != null) return r;
-        // 短链尝试跟随一次重定向
-        try {
-            String resolved = resolveRedirect(url);
-            if (resolved != null && !resolved.equals(url)) return parseUrl(resolved);
-        } catch (Throwable ignored) {
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) return null;
+        Matcher m = URL_PATTERN.matcher(trimmed);
+        if (m.find()) {
+            String url = m.group();
+            Ref r = parseUrl(url);
+            if (r != null) return r;
+            // 短链尝试跟随一次重定向
+            try {
+                String resolved = resolveRedirect(url);
+                if (resolved != null && !resolved.equals(url)) return parseUrl(resolved);
+            } catch (Throwable ignored) {
+            }
+            return null;
+        }
+        // 第六十三轮：酷狗音乐分享的纯数字酷狗码（如 18239806，也兼容「酷狗码：18239806」）
+        Matcher cm = Pattern.compile("^(?:酷狗(?:音乐)?(?:歌单)?码?[:：\\s]*)?(\\d{5,12})$").matcher(trimmed);
+        if (cm.find()) {
+            String digits = cm.group(1);
+            if (digits != null && !digits.isEmpty()) {
+                Ref r = new Ref();
+                r.platform = "kg";
+                r.id = "kgcode:" + digits;
+                r.kgCode = true;
+                return r;
+            }
         }
         return null;
     }

@@ -1,23 +1,65 @@
-# FastMusic build script
-# aapt2 -> javac -> R8 -> merge dex -> zipalign -> sign (platform key)
+# FastMusic build script (open-source portable version)
+# aapt2 -> javac -> R8 -> merge dex -> zipalign -> apksigner
+# Requires: PowerShell 7, JDK 8+, Android SDK, Python 3 on PATH.
+param(
+    [string]$SdkRoot = $(
+        if ($env:ANDROID_HOME) { $env:ANDROID_HOME }
+        elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT }
+        else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+    ),
+    [string]$BuildToolsVersion = '',
+    [string]$Platform = 'android-34',
+    [string]$BuildDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'fastmusic_build'),
+    [string]$Keystore = $env:FASTMUSIC_KEYSTORE,
+    [string]$KeyAlias = $env:FASTMUSIC_KEY_ALIAS,
+    [string]$StorePass = $env:FASTMUSIC_STORE_PASS,
+    [string]$KeyPass = $env:FASTMUSIC_KEY_PASS
+)
 $ErrorActionPreference = 'Stop'
 
 $SRC_DIR = $PSScriptRoot
-$BUILD   = 'D:\fastmusic_build'
-$APP_VER = '0.0.13'
-$APP_CODE = 13
+$BUILD   = $BuildDir
+$APP_VER = '0.0.62'
+$APP_CODE = 62
 
-$SDK = 'C:\asdk'
-$BT = Join-Path $SDK 'build-tools\36.1.0'
-$ANDROID_JAR = Join-Path $SDK 'platforms\android-34\android.jar'
+if (-not (Test-Path -LiteralPath $SdkRoot)) {
+    throw "Android SDK not found: $SdkRoot. Set ANDROID_HOME or pass -SdkRoot."
+}
+if ($BUILD.TrimEnd('\', '/').Length -lt 4) { throw "Refusing unsafe build dir: $BUILD" }
+
+$btRoot = Join-Path $SdkRoot 'build-tools'
+if (-not $BuildToolsVersion) {
+    $btDirs = Get-ChildItem -Directory $btRoot -ErrorAction SilentlyContinue | Sort-Object { [version]($_.Name -replace '[^0-9.]', '') } -Descending
+    if (-not $btDirs) { throw "No build-tools found under $btRoot" }
+    $BT = $btDirs[0].FullName
+} else {
+    $BT = Join-Path $btRoot $BuildToolsVersion
+}
 $AAPT2 = Join-Path $BT 'aapt2.exe'
-$D8 = Join-Path $BT 'd8.bat'
 $ZIPALIGN = Join-Path $BT 'zipalign.exe'
 $APKSIGNER = Join-Path $BT 'apksigner.bat'
-$R8_JAR = Join-Path $SDK 'cmdline-tools\latest\lib\r8.jar'
+
+$platformsRoot = Join-Path $SdkRoot 'platforms'
+$ANDROID_JAR = Join-Path $platformsRoot "$Platform\android.jar"
+if (-not (Test-Path -LiteralPath $ANDROID_JAR)) {
+    $platDirs = Get-ChildItem -Directory $platformsRoot -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+    if (-not $platDirs) { throw "No Android platform found under $platformsRoot" }
+    $ANDROID_JAR = Join-Path $platDirs[0].FullName 'android.jar'
+}
+
+$R8_JAR = Join-Path $SdkRoot 'cmdline-tools\latest\lib\r8.jar'
+if (-not (Test-Path -LiteralPath $R8_JAR)) {
+    $r8 = Get-ChildItem -Path (Join-Path $SdkRoot 'cmdline-tools') -Recurse -Filter 'r8.jar' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $r8) { throw "r8.jar not found. Install Android cmdline-tools or pass a complete Android SDK." }
+    $R8_JAR = $r8.FullName
+}
 $ZXING_JAR = Join-Path $SRC_DIR 'libs\core-3.5.3.jar'
 
-if (Test-Path $BUILD) { Remove-Item $BUILD -Recurse -Force }
+foreach ($exe in @($AAPT2, $ZIPALIGN, $APKSIGNER)) {
+    if (-not (Test-Path -LiteralPath $exe)) { throw "Missing build tool: $exe" }
+}
+
+if (Test-Path -LiteralPath $BUILD) { Remove-Item -LiteralPath $BUILD -Recurse -Force }
 foreach ($d in 'src','res','assets','compiled','out','classes','dex','gen') {
     New-Item -ItemType Directory -Path (Join-Path $BUILD $d) -Force | Out-Null
 }
@@ -58,8 +100,12 @@ Get-ChildItem -Path 'src','gen' -Recurse -Filter '*.java' | ForEach-Object { $_.
     Set-Content -Encoding ASCII 'sources.txt'
 $srcText = Get-Content -Raw -Encoding UTF8 'sources.txt'
 if ($srcText -match 'error:|错误:') { throw 'source scan failed' }
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 & javac --release 8 -encoding UTF-8 -nowarn -cp "$ANDROID_JAR;$ZXING_JAR" -d classes '@sources.txt' 2>&1 | Tee-Object -FilePath 'javac.log'
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw 'javac failed' }
+$javacExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEAP
+if ($javacExit -ne 0) { Pop-Location; throw 'javac failed' }
 
 Write-Host '==> r8'
 & jar cf app-classes.jar -C classes .
@@ -102,16 +148,22 @@ Write-Host '==> zipalign'
 & $ZIPALIGN -f -p 4 (Join-Path $BUILD 'out\base.apk') (Join-Path $BUILD 'out\aligned.apk')
 if ($LASTEXITCODE -ne 0) { throw 'zipalign failed' }
 
-Write-Host '==> apksigner (platform key)'
+Write-Host '==> apksigner'
 $OUT_DIR = Join-Path $SRC_DIR 'out'
 New-Item -ItemType Directory -Path $OUT_DIR -Force | Out-Null
 $APK = Join-Path $OUT_DIR ("FastMusic-$APP_VER.apk")
-& $APKSIGNER sign --key (Join-Path $SRC_DIR 'syskey\platform.pk8') `
-    --cert (Join-Path $SRC_DIR 'syskey\platform.x509.pem') `
-    --out $APK (Join-Path $BUILD 'out\aligned.apk')
+if (-not $Keystore) {
+    $Keystore = Join-Path $SRC_DIR 'syskey\debug.keystore'
+}
+if (-not (Test-Path -LiteralPath $Keystore)) {
+    throw "Keystore not found. Create your own signing key and pass -Keystore/-KeyAlias/-StorePass/-KeyPass or set FASTMUSIC_* environment variables. Do not commit private keys."
+}
+if (-not $StorePass) { throw 'Missing keystore password. Set FASTMUSIC_STORE_PASS or pass -StorePass.' }
+if (-not $KeyPass) { $KeyPass = $StorePass }
+if (-not $KeyAlias) { throw 'Missing key alias. Set FASTMUSIC_KEY_ALIAS or pass -KeyAlias.' }
+& $APKSIGNER sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "pass:$StorePass" --key-pass "pass:$KeyPass" --min-sdk-version 19 --v1-signing-enabled true --v2-signing-enabled true --out $APK (Join-Path $BUILD 'out\aligned.apk')
 if ($LASTEXITCODE -ne 0) { throw 'apksigner failed' }
 
 & $APKSIGNER verify --print-certs $APK | Select-Object -First 4
 $fi = Get-Item $APK
 Write-Host ("APK: {0}  {1} bytes  ({2:N1} KB)" -f $fi.FullName, $fi.Length, ($fi.Length / 1024))
-

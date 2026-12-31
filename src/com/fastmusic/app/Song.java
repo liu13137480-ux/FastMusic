@@ -21,6 +21,18 @@ final class Song {
     /** 本次播放由音源匹配得到的临时直链（不持久化，避免过期地址写回歌单）。 */
     String resolvedUri;
     long resolvedAt;
+    /** 第五十四轮：本次直链实际匹配到的音质档位（128k / 320k / flac / flac24bit），未知为 null。 */
+    String resolvedQuality;
+    /** 平台单曲播放量 / 热度值（如网易云 popularity、酷我 score100、咪咕 playNumDesc）；平台未提供时为 0。 */
+    long playCount;
+    /** 在线曲目：来源平台（tx/kg/kw/wy/mg 等）与平台原始 id，供 MusicFree 协议优先匹配同平台音源。 */
+    String onlinePlatform;
+    String onlineKeyId;
+    /** MusicFree 协议：来源插件 key、插件平台（qq/kugou/...）与插件返回的原始 musicItem JSON（不写入歌单）。 */
+    String mfPluginKey;
+    String mfPlatform;
+    String mfItemJson;
+
     /** 在线音源预匹配状态：0 未知 / 1 匹配中 / 2 已匹配 / 3 无可用音源（失败置灰不可点）。 */
     public static final int MATCH_UNKNOWN = 0;
     public static final int MATCHING = 1;
@@ -110,8 +122,17 @@ final class Song {
         return 0;
     }
 
-    /** 列表里显示的码率文字，如 128k / 320k；无法得知时返回空串。 */
+    /** 列表里显示的码率文字，如 128k / 320k；在线曲目按实际匹配到的音质显示，未知时返回空串。 */
     String bitrateText() {
+        if (online) {
+            String q = resolvedQuality == null ? "" : resolvedQuality.trim().toLowerCase();
+            if (q.equals("flac24bit") || q.equals("flac_24bit") || q.equals("hires")) return "FLAC 24bit";
+            if (q.equals("flac") || q.equals("lossless")) return "FLAC";
+            if (q.equals("320k") || q.equals("320")) return "320k";
+            if (q.equals("192k") || q.equals("192")) return "192k";
+            if (q.equals("128k") || q.equals("128")) return "128k";
+            return "";
+        }
         int kb = bitrateKbps();
         return kb > 0 ? kb + "k" : "";
     }

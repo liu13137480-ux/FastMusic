@@ -35,6 +35,13 @@ final class Prefs {
                     .remove("hebSourceMigrated")
                     .putBoolean("builtinSourceCleanV4", true).apply();
         }
+        // 第五十六轮：在线匹配超时默认从 3s 放宽到 5s；老版本存下的旧默认 3s 一次性迁到 5s（手动改过的其它值保留）
+        if (!sp.getBoolean("timeoutDefault5Migrated", false)) {
+            if (sp.contains("sourceTimeoutSec") && sp.getInt("sourceTimeoutSec", 5) == 3) {
+                sp.edit().putInt("sourceTimeoutSec", 5).apply();
+            }
+            sp.edit().putBoolean("timeoutDefault5Migrated", true).apply();
+        }
     }
 
     /** 首次打开必须同意的用户协议与免责声明（仅本机保存）。 */
@@ -102,6 +109,36 @@ final class Prefs {
 
     void setViewMode(int v) {
         sp.edit().putInt("viewMode", v).apply();
+    }
+
+    // 歌单 / 榜单详情排序：0 默认顺序 / 1 歌曲名 A-Z / 2 歌手名 A-Z / 3 播放量高→低 / 4 播放量低→高
+    int plSortMode() {
+        int v = sp.getInt("plSortMode", 0);
+        return Math.max(0, Math.min(4, v));
+    }
+
+    void setPlSortMode(int v) {
+        sp.edit().putInt("plSortMode", Math.max(0, Math.min(4, v))).apply();
+    }
+
+    // 主界面排序：默认保持第六十八轮的歌曲名 A-Z；0 默认顺序 / 1 歌曲名 A-Z / 2 歌手名 A-Z / 3 播放量高→低 / 4 播放量低→高
+    int homeSortMode() {
+        int v = sp.getInt("homeSortMode", 1);
+        return Math.max(0, Math.min(4, v));
+    }
+
+    void setHomeSortMode(int v) {
+        sp.edit().putInt("homeSortMode", Math.max(0, Math.min(4, v))).apply();
+    }
+
+    // 本地歌曲列表排序：0 默认顺序（曲库原顺序）/ 1 歌曲名 A-Z / 2 歌手名 A-Z / 3 播放量高→低 / 4 播放量低→高
+    int localSortMode() {
+        int v = sp.getInt("localSortMode", 0);
+        return Math.max(0, Math.min(4, v));
+    }
+
+    void setLocalSortMode(int v) {
+        sp.edit().putInt("localSortMode", Math.max(0, Math.min(4, v))).apply();
     }
 
     // ---- 歌词 ----
@@ -231,14 +268,24 @@ final class Prefs {
         sp.edit().putBoolean("hebSourceMigrated", v).apply();
     }
 
-    /** 在线歌曲音源匹配超时（秒），范围 1~10，默认 3 秒；超过即跳过当前歌曲。 */
+    /** 在线歌曲音源匹配超时（秒），范围 1~10，默认 5 秒（第五十六轮由 3 秒放宽）；超过即跳过当前歌曲。 */
     int sourceTimeoutSec() {
-        int v = sp.getInt("sourceTimeoutSec", 3);
+        int v = sp.getInt("sourceTimeoutSec", 5);
         return Math.max(1, Math.min(10, v));
     }
 
     void setSourceTimeoutSec(int v) {
         sp.edit().putInt("sourceTimeoutSec", Math.max(1, Math.min(10, v))).apply();
+    }
+
+    /** 第六十五轮：当前列表「同时解析数量」——自动匹配时一次从当前歌曲周围顺带解析多少首歌，范围 1~10，默认 3。 */
+    int matchParseCount() {
+        int v = sp.getInt("matchParseCount", 3);
+        return Math.max(1, Math.min(10, v));
+    }
+
+    void setMatchParseCount(int v) {
+        sp.edit().putInt("matchParseCount", Math.max(1, Math.min(10, v))).apply();
     }
 
     /** 主界面当前展示的歌单 id（主界面 = 所选歌单的歌曲列表，不是歌单方格）。 */
@@ -281,6 +328,29 @@ final class Prefs {
 
     void setEnabledSources(String csv) {
         sp.edit().putString("enabledSources", csv == null ? "" : csv).apply();
+    }
+
+    // ---- 第一轮：音源协议（0=LX Music 脚本，1=MusicFree 插件，-1=尚未选择，首次启动时弹窗选择） ----
+    static final int PROTOCOL_UNSET = -1;
+    static final int PROTOCOL_LX = 0;
+    static final int PROTOCOL_MF = 1;
+
+    int sourceProtocol() {
+        int v = sp.getInt("sourceProtocol", PROTOCOL_UNSET);
+        if (v != PROTOCOL_LX && v != PROTOCOL_MF) return PROTOCOL_UNSET;
+        return v;
+    }
+
+    void setSourceProtocol(int v) {
+        sp.edit().putInt("sourceProtocol", v == PROTOCOL_MF ? PROTOCOL_MF : PROTOCOL_LX).apply();
+    }
+
+    String mfSourcesJson() {
+        return sp.getString("mfSourcesJson", "[]");
+    }
+
+    void setMfSourcesJson(String json) {
+        sp.edit().putString("mfSourcesJson", json == null ? "[]" : json).apply();
     }
 
     String customSources() {
@@ -446,6 +516,64 @@ final class Prefs {
         sp.edit().putString("scanFolders", v == null ? "" : v).apply();
     }
 
+    /** 第六十四轮：手动添加的文件夹（绝对路径，每行一个）；支持隐藏目录、U 盘、移动硬盘目录，扫描时不受「扫描目录」关键词与隐藏目录规则限制。 */
+    String manualFolders() {
+        return sp.getString("manualFolders", "");
+    }
+
+    void setManualFolders(String v) {
+        sp.edit().putString("manualFolders", v == null ? "" : v).apply();
+    }
+
+    /** 读取手动添加的文件夹列表（去空行、去重、保持顺序）。 */
+    java.util.List<String> manualFolderList() {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        String raw = manualFolders();
+        if (raw == null || raw.isEmpty()) return list;
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        for (String line : raw.split("\\r?\\n")) {
+            String p = line == null ? "" : line.trim();
+            if (p.isEmpty()) continue;
+            while (p.length() > 1 && p.endsWith("/")) p = p.substring(0, p.length() - 1);
+            if (seen.add(p.toLowerCase(java.util.Locale.ROOT))) list.add(p);
+        }
+        return list;
+    }
+
+    /** 追加一个手动文件夹；已存在返回 false。 */
+    boolean addManualFolder(String path) {
+        String p = path == null ? "" : path.trim();
+        if (p.isEmpty()) return false;
+        while (p.length() > 1 && p.endsWith("/")) p = p.substring(0, p.length() - 1);
+        java.util.List<String> list = manualFolderList();
+        for (String e : list) if (e.equalsIgnoreCase(p)) return false;
+        list.add(p);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(list.get(i));
+        }
+        setManualFolders(sb.toString());
+        return true;
+    }
+
+    boolean removeManualFolder(String path) {
+        if (path == null) return false;
+        java.util.List<String> list = manualFolderList();
+        boolean removed = false;
+        StringBuilder sb = new StringBuilder();
+        for (String e : list) {
+            if (e.equalsIgnoreCase(path.trim())) {
+                removed = true;
+                continue;
+            }
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(e);
+        }
+        if (removed) setManualFolders(sb.toString());
+        return removed;
+    }
+
     // ---- 歌单 ----
     String currentList() {
         return sp.getString("currentList", "local");
@@ -471,5 +599,98 @@ final class Prefs {
 
     void setPermAsked(boolean v) {
         sp.edit().putBoolean("permAsked", v).apply();
+    }
+
+    // ---- 音效（第四十六轮：恢复旧版音频效果，41 轮前被整体删除） ----
+    boolean floatDecode() {
+        return sp.getBoolean("floatDecode", false);
+    }
+
+    void setFloatDecode(boolean v) {
+        sp.edit().putBoolean("floatDecode", v).apply();
+    }
+
+    boolean fxCompOn() {
+        return sp.getBoolean("fxCompOn", false);
+    }
+
+    void setFxCompOn(boolean v) {
+        sp.edit().putBoolean("fxCompOn", v).apply();
+    }
+
+    int fxCompRatioTenths() {
+        return Math.max(10, Math.min(100, sp.getInt("fxCompRatio", 40)));
+    }
+
+    void setFxCompRatioTenths(int v) {
+        sp.edit().putInt("fxCompRatio", Math.max(10, Math.min(100, v))).apply();
+    }
+
+    int fxCompThreshold() {
+        return Math.max(-30, Math.min(0, sp.getInt("fxCompThreshold", -18)));
+    }
+
+    void setFxCompThreshold(int v) {
+        sp.edit().putInt("fxCompThreshold", Math.max(-30, Math.min(0, v))).apply();
+    }
+
+    String fxCustomGains() {
+        return sp.getString("fxCustomGains", "");
+    }
+
+    void setFxCustomGains(String v) {
+        sp.edit().putString("fxCustomGains", v == null ? "" : v).apply();
+    }
+
+    boolean fxEnabled() {
+        return fxPreset() != 0 || fxPreampTenths() != 0 || fxMaxOn() || fxReverbV3On() || fxCompOn();
+    }
+
+    int fxMaxLevel() {
+        return Math.max(0, Math.min(100, sp.getInt("fxMaxLevel", 68)));
+    }
+
+    void setFxMaxLevel(int v) {
+        sp.edit().putInt("fxMaxLevel", Math.max(0, Math.min(100, v))).apply();
+    }
+
+    boolean fxMaxOn() {
+        return sp.getBoolean("fxMaxOn", false);
+    }
+
+    void setFxMaxOn(boolean v) {
+        sp.edit().putBoolean("fxMaxOn", v).apply();
+    }
+
+    int fxPreampTenths() {
+        return Math.max(-60, Math.min(60, sp.getInt("fxPreampTenths", 0)));
+    }
+
+    void setFxPreampTenths(int v) {
+        sp.edit().putInt("fxPreampTenths", Math.max(-60, Math.min(60, v))).apply();
+    }
+
+    int fxPreset() {
+        return Math.max(0, Math.min(AudioFx.count() - 1, sp.getInt("fxPresetV2", 0)));
+    }
+
+    void setFxPreset(int v) {
+        sp.edit().putInt("fxPresetV2", Math.max(0, Math.min(AudioFx.count() - 1, v))).apply();
+    }
+
+    int fxReverbV3Level() {
+        return Math.max(0, Math.min(100, sp.getInt("fxReverbV3Level", 45)));
+    }
+
+    void setFxReverbV3Level(int v) {
+        sp.edit().putInt("fxReverbV3Level", Math.max(0, Math.min(100, v))).apply();
+    }
+
+    boolean fxReverbV3On() {
+        return sp.getBoolean("fxReverbV3On", false);
+    }
+
+    void setFxReverbV3On(boolean v) {
+        sp.edit().putBoolean("fxReverbV3On", v).apply();
     }
 }
